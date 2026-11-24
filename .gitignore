@@ -1,0 +1,34 @@
+# build output and packages
+build*/
+dist/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.log
+__pycache__/
+# game binaries, captures, logs, disassembly, crash dumps, backups of the player's game folder
+re/
+backups/
+# NVIDIA SDK files (DLSS library ships in the release zip only)
+third_party/ngx/
+third_party/dlss_cnn/
+# internal development notes
+AC4_PLAN.md
+HANDOVER.md
+FIX_CHANGES.md
+RESUME*.md
+# development test runners (fake-headset / live test scripts)
+tools/*
+!tools/AC4-Launch-VR.ps1
+!tools/Assassin's Creed IV Black Flag VR.bat
+!tools/Assassin's Creed IV Black Flag VR (SteamVR).bat
+!tools/make_package.py
+!tools/Deploy-Dev.ps1
+!tools/FlatMods.ps1
+!tools/xr_config32.cpp
+!tools/panel_preview/
+# vendored SDK CI files (pushing workflows needs extra token scope)
+third_party/*/.github/
+third_party/*/.azure-pipelines/
