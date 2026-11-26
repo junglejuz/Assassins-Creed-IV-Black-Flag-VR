@@ -1,4 +1,4 @@
-<#
+﻿<#
   Assassin's Creed IV Black Flag VR installer.
 
   Double-click Install-BlackFlagVR.bat. It finds the game, copies the mod into the game folder, copies the tested VR
@@ -15,7 +15,10 @@ param([string]$GameDir, [string]$DataDir, [switch]$Yes, [switch]$NoShortcuts)
 $Mod = @{
     Name        = "Assassin's Creed IV Black Flag VR"
     Exe         = 'AC4BFSP.exe'
-    ExeSha256   = '732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD'   # Steam build the mod was made for
+    ExeSha256   = '732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD'   # Steam build the mod was made for (as JJ has it)
+    # Same build with the large-address flag cleared and the header checksum zeroed: 4GB patch tools change only those two
+    # fields, so an unpatched or re-patched copy of the same Steam build matches this (2026-11-26, player report).
+    ExeCoreSha  = 'A61B5AA88C838CF100840F206FFD3F9DD762DB466E496A222D685955CD055D4B'
     SteamFolder = "Assassin's Creed IV Black Flag"                                          # under steamapps\common
     Backup      = 'BlackFlagVR_backup'                                                       # in the game folder
 }
@@ -80,8 +83,22 @@ while (-not $GameDir -or -not (Test-Path -LiteralPath (Join-Path $GameDir $Mod.E
 if (Get-Process -Name 'AC4BFSP', 'AC4BFMP' -ErrorAction SilentlyContinue) { Fail "Assassin's Creed IV is running. Close it, then run the installer again." }
 $GameDir = [IO.Path]::GetFullPath($GameDir)
 Say "  Game: $GameDir"
-if ((Get-FileHash -LiteralPath (Join-Path $GameDir $Mod.Exe)).Hash -ne $Mod.ExeSha256) {
-    Fail 'this copy of the game is a different version from the one the mod was made for (the current Steam version). Nothing was changed.'
+$exePath = Join-Path $GameDir $Mod.Exe
+$exeHash = (Get-FileHash -LiteralPath $exePath).Hash
+$exeBytes = [IO.File]::ReadAllBytes($exePath)
+$pe = [BitConverter]::ToInt32($exeBytes, 0x3C)
+$laa = ([BitConverter]::ToUInt16($exeBytes, $pe + 22) -band 0x20) -ne 0
+if ($exeHash -ne $Mod.ExeSha256) {
+    # Compare without the large-address flag and the header checksum (the only fields a 4GB patch tool changes).
+    $core = [byte[]]$exeBytes.Clone()
+    $c = [BitConverter]::ToUInt16($core, $pe + 22) -band 0xFFDF; $core[$pe + 22] = $c -band 0xFF; $core[$pe + 23] = $c -shr 8
+    for ($i = 0; $i -lt 4; $i++) { $core[$pe + 88 + $i] = 0 }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $coreHash = -join ($sha.ComputeHash($core) | ForEach-Object { $_.ToString('X2') })
+    if ($coreHash -ne $Mod.ExeCoreSha) {
+        Say "  AC4BFSP.exe: $([math]::Round($exeBytes.Length / 1MB, 1)) MB, dated $((Get-Item -LiteralPath $exePath).LastWriteTime.ToString('yyyy-MM-dd')), SHA256 $exeHash" Yellow
+        Fail "this copy of the game is a different version from the one the mod was made for (the current Steam version, AC4BFSP.exe dated 2023-11-15). If Steam's 'Verify integrity of game files' does not help, please send the yellow line above to the mod page. Nothing was changed."
+    }
 }
 if (-not $DataDir) { $DataDir = Join-Path $env:LOCALAPPDATA 'AC4VR' }
 
@@ -105,6 +122,17 @@ Say '  Ready.' Green
 
 # ---- 3. the mod ---------------------------------------------------------------------------------
 Step '3. Copying the mod into the game folder'
+# The mod was built and tested with the game allowed 4 GB of memory (the large-address flag; VR needs more than the stock 2 GB).
+# Set it if this copy lacks it; the untouched exe is kept in the backup folder and the uninstaller puts it back.
+if (-not $laa) {
+    New-Item -ItemType Directory -Force $bk | Out-Null
+    $orig = Join-Path $bk 'AC4BFSP.exe.original'
+    if (-not (Test-Path -LiteralPath $orig)) { Copy-Item -LiteralPath $exePath -Destination $orig }
+    $c = [BitConverter]::ToUInt16($exeBytes, $pe + 22) -bor 0x20; $exeBytes[$pe + 22] = $c -band 0xFF; $exeBytes[$pe + 23] = $c -shr 8
+    # The header checksum is left as it is (Windows ignores it for programs; the Steam file's own value is not the computed one).
+    [IO.File]::WriteAllBytes($exePath, $exeBytes)
+    Say '  AC4BFSP.exe may now use 4 GB of memory (original kept in BlackFlagVR_backup).'
+}
 $files = @('version.dll', 'ac4vr.dll', 'xinput1_3.dll', "Assassin's Creed IV Black Flag VR.bat",
            "Assassin's Creed IV Black Flag VR (SteamVR).bat", 'Uninstall-BlackFlagVR.bat', 'Uninstall-BlackFlagVR.ps1')
 foreach ($f in $files) {

@@ -1,4 +1,4 @@
-<#
+﻿<#
   Assassin's Creed IV Black Flag VR uninstaller. The installer copies it into the game folder (next to AC4BFSP.exe).
   Removes the mod and the shortcuts, puts back anything the installer moved aside (a 3D-vision fix, ReShade, another mod's
   version.dll / xinput1_3.dll) and deletes the mod's own VR settings, logs and pictures (%LOCALAPPDATA%\AC4VR).
@@ -59,6 +59,9 @@ if (Test-Path -LiteralPath $moved) {
         if (-not (Test-Path -LiteralPath $dst)) { Move-Item -LiteralPath $f.FullName -Destination $dst; Say "  $($f.Name) is back." }
     }
 }
+# The installer kept the untouched game exe if it had to allow it 4 GB of memory.
+$origExe = Join-Path $bk 'AC4BFSP.exe.original'
+if (Test-Path -LiteralPath $origExe) { Copy-Item -LiteralPath $origExe -Destination (Join-Path $GameDir $Exe) -Force; Remove-Item -LiteralPath $origExe -Force; Say "  $Exe is back as it was." }
 Say '  Mod files removed.' Green
 
 # ---- shortcuts ----------------------------------------------------------------------------------------
