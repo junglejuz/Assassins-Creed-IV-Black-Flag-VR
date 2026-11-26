@@ -317,6 +317,16 @@ void slot_after_timer() {
 }
 void parity_begin(bool left);
 void eyepos_frame_start();   // EYEPOS (below)
+// NOCAP (2026-11-26): the Steam exe's timer sleeps until a deadline 15.67 ms after the last tick (timer +0x70/+0x74, set from the
+// ticks-per-ms global 0x4DD3E80 in modes 2/4, frame cap ~64 fps). JJ's own exe (rewritten 2023-11-15 by an unknown tool) had that cut
+// to ~4 ms, so every pairs/s figure up to 0.1.1 was measured uncapped; players with the untouched Steam file were capped. The runtime
+// owns pacing (VR_ESSENTIALS §4): clear the deadline after each tick so the next tick never sleeps. `aa ac4 nocap on|off` (ini NoCap).
+std::atomic<bool> noCap{true}; std::atomic<unsigned> capClears{};
+void nocap_after(void* self) {
+    if (!noCap.load(std::memory_order_relaxed) || !self) return;
+    __try { auto* d = reinterpret_cast<volatile uint32_t*>(static_cast<char*>(self) + 0x70); if (d[0] | d[1]) { d[0] = 0; d[1] = 0; ++capClears; } }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
 void __fastcall timer_h(void* self, void* edx) {
     ++timerCalls; trace("timer", uintptr_t(self));
     judge_world_stability();
@@ -324,11 +334,11 @@ void __fastcall timer_h(void* self, void* edx) {
     { // LOADFOLLOW v2 (2026-11-25, JJ: loading-screen Edward "low resolution": with AFW off the runtime still DLSS-captured each load frame
       // for the synth path, the synth refused, and the fallback captured the SAME frame again -> DLSS fallback 635 / pairs 0). The load synth
       // hook is now registered only while LOADAFW AND the panel AFW switch are on.
-      const int want = (loadAfw.load(std::memory_order_relaxed) && afw::on()) ? 1 : 0;
+      const int want = (loadAfw.load(std::memory_order_relaxed) && (afw::on() || afw::load_always())) ? 1 : 0;   /* LOADALWAYS (JJ 2026-11-27 chose: rebuild load frames even with AFW off) */
       if (want != loadSynthLast) { loadSynthLast = want; vr::set_load_synth_hook(want ? &afw::synth_load : nullptr); } }
     if (afwFrame && !afwHold.load()) {
         holdFrame = false; lastUpdateHeld = false; frameIsLeft = !afwLeftLast; afwLeftLast = frameIsLeft; ++afwFrames;
-        parity_begin(frameIsLeft); eyepos_frame_start(); timerO(self, edx); slot_after_timer(); return;
+        parity_begin(frameIsLeft); eyepos_frame_start(); timerO(self, edx); nocap_after(self); slot_after_timer(); return;
     }
     holdFrame = holdOn && !lastUpdateHeld && holdAllowed; lastUpdateHeld = holdFrame; frameIsLeft = holdFrame;
     // LOAD3D (ACB; JJ 2026-11-21: "the game should enter 3d as soon as clicking into a save"): between StartLoadingEvent and
@@ -350,7 +360,7 @@ void __fastcall timer_h(void* self, void* edx) {
         slot_log("after step(0)"); slot_after_timer(); slot_log("slot set");
         return;
     }
-    timerO(self, edx);
+    timerO(self, edx); nocap_after(self);
     slot_log("after timer"); slot_after_timer(); slot_log("slot set");
 }
 
@@ -380,6 +390,11 @@ void offset_pose(vr::HeadPose& p) {
     p.qx = n[0]; p.qy = n[1]; p.qz = n[2]; p.qw = n[3];
 }
 vr::StereoPose pose{}; bool poseValid{}; uint32_t generation{};
+// SAMECAM (2026-11-26, diagnostic for LANTERN: per-eye lantern light on NPCs at a distance, steady, resolves up close): both eyes take
+// the head's POSITION (orientation and lens untouched; add `aa ac4 lens centred` for a fully identical camera). Same light in both eyes
+// then = a per-eye decision from the eye's position; still different = tied to each eye's own frame. `aa ac4 samecam on|off`, not saved.
+std::atomic<bool> sameCam{false};
+void same_cam(vr::StereoPose& s) { if (!sameCam.load(std::memory_order_relaxed)) return; for (auto& e : s.eyes) { e.px = s.head.px; e.py = s.head.py; e.pz = s.head.pz; } }
 SRWLOCK poseLock = SRWLOCK_INIT;
 float yawRef{}, posRef[3]{};
 void relative(vr::HeadPose& p) {
@@ -394,8 +409,15 @@ V3 mulv(V3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
 V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 V3 norm(V3 a) { const float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); return l > 1e-6f ? mulv(a, 1 / l) : V3{0, 1, 0}; }
 // Game camera rows (right / forward / up / position, Z up, metres) + XR eye pose -> eye camera rows, same layout (ACB).
+// STEADYHEAD (2026-11-26, JJ: on desync the camera "floats up into the sky looking down at your body ... it sort of jumps a couple of
+// times"; no mod event in the log then): the level heading was the flattened FORWARD row, which shrinks to noise when the game camera
+// looks nearly straight down/up -> the heading swings. Exact for a roll-free camera at any pitch: heading = fwd_h * cos(pitch) -
+// up_h * sin(pitch) (sin(pitch) = fwd.z). Same result as before at ordinary pitches. `aa ac4 steadyhead on|off` (ini SteadyHead).
+std::atomic<bool> steadyHead{true};
 void eye_matrix(const float g[16], const vr::HeadPose& e, float units, float out[16]) {
-    V3 f{g[4], g[5], 0}; if (std::fabs(f.x) + std::fabs(f.y) < 1e-4f) f = {g[8], g[9], 0};
+    V3 f{g[4], g[5], 0};
+    if (steadyHead.load(std::memory_order_relaxed)) { const float sp = std::clamp(g[6], -1.f, 1.f), cp = std::sqrt(std::max(0.f, 1 - sp * sp)); f = {g[4] * cp - g[8] * sp, g[5] * cp - g[9] * sp, 0}; }
+    if (std::fabs(f.x) + std::fabs(f.y) < 1e-4f) f = {g[8], g[9], 0};
     f = norm(f); V3 u{0, 0, 1}; V3 r = cross(f, u);
     // MAPPITCH (2026-11-25, JJ: the map's 3D "appears to be looking up from the ground surface of the hologram up into the sky"): the map
     // camera looks straight down; the level-horizon rule flattened it. In menus the eyes keep the game camera's own tilt.
@@ -596,7 +618,7 @@ using UiMat_t = void*(__fastcall*)(void* self, void* edx, void* out); UiMat_t ui
 // MENUTALL (2026-11-25, JJ: the map in "a squarer container. Without it cutting off the bottom ... expand its window, not crop it"): in
 // menus (MENUSHEET) the HUD box keeps the eye's WIDTH and gets taller - aspect menuTall (16:9 = as before) - centred in the eye picture,
 // and the runtime's menu panel takes the same shape. `aa ac4 menuaspect <w/h>` (1.778 = old, 1.333 = 4:3, 1 = square), ini MenuAspect x1000.
-std::atomic<unsigned> menuTextThr{10}, mapPanelThr{15}; std::atomic<bool> mapNow{false};   // MAPSHAPE v2: mapPanelThr = map terrain draws (ps B44DE891) per frame
+std::atomic<unsigned> menuTextThr{30}, mapPanelThr{15}; std::atomic<bool> mapNow{false};   // MAPSHAPE v2: mapPanelThr = map terrain draws (ps B44DE891) per frame
 std::atomic<float> menuTall{1.333f};   /* 2026-11-25: square stretched the map (the game lays out no narrower than 4:3) */   /* 2026-11-25: 4:3 stretched the pause card (its own 16:9 lens) - default 16:9 */ std::atomic<unsigned> menuTallSwaps{};
 void* __fastcall uiMat_h(void* self, void* edx, void* out) {
     void* cam = tsCam; float saved[5]{}; bool sw = false;
@@ -730,15 +752,15 @@ void* __cdecl uiProj2_c(float* out, float nearZ, float farZ, float fov, float as
 // `aa ac4 anchors` lists the last frame's anchors (world point, layer NDC, caller).
 using Project_t = unsigned char(__cdecl*)(const float* vp, const float* world, float* out); Project_t projectO{};
 struct Anchor { float w[3], ndc[3]; uintptr_t ret; unsigned char on; int which; unsigned frame; };
-Anchor anchors[64]{}; std::atomic<unsigned> anchorN{}, anchorCalls{}, projectCalls{}; SRWLOCK anchorLock = SRWLOCK_INIT;
+Anchor anchors[256]{};   /* 2026-11-25: was 64 - a crowd can wrap the ring within one frame */ std::atomic<unsigned> anchorN{}, anchorCalls{}, projectCalls{}; SRWLOCK anchorLock = SRWLOCK_INIT;
 unsigned char __cdecl project_h(const float* vp, const float* world, float* out) {
     const unsigned char r = projectO(vp, world, out); ++projectCalls;
     char* l = static_cast<char*>(uiLayer.load());
     if (l && (vp == reinterpret_cast<const float*>(l + 0x100) || vp == reinterpret_cast<const float*>(l + 0x140))) {
         float w[3]{}, o[3]{}; if (read(world, w, 12) && read(out, o, 12)) {
-            const unsigned k = anchorCalls++ % 64; AcquireSRWLockExclusive(&anchorLock);
+            const unsigned k = anchorCalls++ % 256; AcquireSRWLockExclusive(&anchorLock);
             anchors[k] = Anchor{{w[0], w[1], w[2]}, {o[0], o[1], o[2]}, uintptr_t(_ReturnAddress()) - base + 0x400000, r, vp == reinterpret_cast<const float*>(l + 0x100) ? 0 : 1, uiLayerCalls.load()};
-            if (anchorN < 64) ++anchorN; ReleaseSRWLockExclusive(&anchorLock);
+            if (anchorN < 256) ++anchorN; ReleaseSRWLockExclusive(&anchorLock);
         }
     }
     return r;
@@ -765,7 +787,7 @@ bool predict_menu_cam(const void* cam, float m[16], float& fov) {
         vr::StereoPose s{}; poseValid = vr::get_stereo_pose(s);
         if (poseValid) {
             if (meta_recentred() | recentre.exchange(false)) { yawRef = std::atan2(2 * (s.head.qx * s.head.qz + s.head.qw * s.head.qy), 1 - 2 * (s.head.qx * s.head.qx + s.head.qy * s.head.qy)); posRef[0] = s.head.px; posRef[1] = s.head.py; posRef[2] = s.head.pz; }
-            relative(s.head); relative(s.eyes[0]); relative(s.eyes[1]); offset_pose(s.head); offset_pose(s.eyes[0]); offset_pose(s.eyes[1]);
+            relative(s.head); relative(s.eyes[0]); relative(s.eyes[1]); offset_pose(s.head); offset_pose(s.eyes[0]); offset_pose(s.eyes[1]); same_cam(s);
             AcquireSRWLockExclusive(&poseLock); pose = s; ReleaseSRWLockExclusive(&poseLock); generation = s.generation;
         }
         preSampled = true;
@@ -788,7 +810,23 @@ bool predict_menu_cam(const void* cam, float m[16], float& fov) {
 void begin_frame_camera(void* cam, bool setup) {
     frameStarted = true; frameCam = cam; havePatch = false; eyeNow = 0; camWritten = false; viaSetup = setup;
     haveGame = read(cam, gameMatrix, 64) && read(static_cast<char*>(cam) + kCamFov, &gameFov, 4) && read(static_cast<char*>(cam) + kCamProj, gameProj, 64);
-    if (haveGame && haveSys && cam == sysCam) { memcpy(gameMatrix, sysMatrix, 64); gameFov = sysFov; }   // CULLHEAD: the camera holds the head pose now
+    const bool fromSys = haveGame && haveSys && cam == sysCam;
+    if (fromSys) { memcpy(gameMatrix, sysMatrix, 64); gameFov = sysFov; }   // CULLHEAD: the camera holds the head pose now
+    {   // CAMJUMP recorder (2026-11-26, JJ: death camera "jumps a couple of times", horizon NOT kept level): any frame whose game camera
+        // forward turns > 12 deg from the previous frame's is logged with the camera object, its source (system copy or read) and the
+        // frame kind. Cheap: one dot product per frame; at most 40 lines a minute.
+        static float pf[3]{}; static void* pcam = nullptr; static bool pSys = false, have = false; static ULONGLONG winAt = 0; static unsigned inWin = 0;
+        if (haveGame) {
+            const float f[3] = {gameMatrix[4], gameMatrix[5], gameMatrix[6]};
+            if (have) { const float d = std::clamp(f[0] * pf[0] + f[1] * pf[1] + f[2] * pf[2], -1.f, 1.f); const float deg = std::acos(d) * 57.2958f;
+                if (deg > 12.f) { const ULONGLONG t = GetTickCount64(); if (t - winAt > 60000) { winAt = t; inWin = 0; }
+                    if (inWin++ < 40) BVR_LOG("[ac4 camjump] %.1f deg | cam %p%s (prev %p) | source %s (prev %s) | pitch %.1f -> %.1f | frame %s%s%s",
+                        deg, cam, cam != pcam ? " CHANGED" : "", pcam, fromSys ? "system copy" : "read", pSys ? "system copy" : "read",
+                        std::asin(std::clamp(pf[2], -1.f, 1.f)) * 57.2958f, std::asin(std::clamp(f[2], -1.f, 1.f)) * 57.2958f,
+                        frameIsLeft ? "held(L)" : "update(R)", loadFrame ? " load" : "", afwFrame ? " afw" : ""); } }
+            memcpy(pf, f, sizeof f); pcam = cam; pSys = fromSys; have = true;
+        }
+    }
     if (haveGame && loadFrame && loadCam.load()) {   // LOADCAM: one game camera per load pair
         if (frameIsLeft) { memcpy(loadLeftMatrix, gameMatrix, 64); loadLeftFov = gameFov; haveLoadLeft = true; }
         else if (haveLoadLeft) { memcpy(loadOwnMatrix, gameMatrix, 64); loadOwnFov = gameFov; loadOwnSaved = true;
@@ -805,6 +843,7 @@ void begin_frame_camera(void* cam, bool setup) {
             }
             relative(s.head); relative(s.eyes[0]); relative(s.eyes[1]);
             offset_pose(s.head); offset_pose(s.eyes[0]); offset_pose(s.eyes[1]);   // CAMOFFSET
+            same_cam(s);
             AcquireSRWLockExclusive(&poseLock); pose = s; ReleaseSRWLockExclusive(&poseLock); generation = s.generation;
         }
     }
@@ -918,6 +957,48 @@ bool eyerays_patch(ID3D11Resource*, void* data, unsigned bytes) {
     if (erPatched.fetch_add(1) < 4) BVR_LOG("[ac4 eyerays] eye %d: X x%.4f, Y x%.4f, Z += %.4f X' %+.4f Y' (|X| %.4f |Y| %.4f |Z| %.4f)", eyeNow < 0 ? 0 : 1, sx, sy, gx * exactRH.v[2][0], gy * exactRH.v[2][1], lx, ly, lz);
     return true;
 }
+// REVPROJ (2026-11-26, JJ: lantern light on NPCs differs per eye, steady, resolves up close; LANTERN2: caused by the LENS). The
+// deferred omni light (ps D67295D0, g_DeferredOmniLight, drawn after the composite with vs 015F06AE) rebuilds each pixel's view
+// position as xy = (ndc + g_ReverseProjectionParams2.xy) * g_ReverseProjectionParams.xy * z ($Globals bytes 336 / 320): Params2 is
+// the off-centre term, and the engine leaves it 0 (its own lens is centred). Per eye frame, in every constant upload: Params2.xy =
+// (gx P20ex, gy P21ex), Params.xy rescaled from the enclosure to the exact lens if they were sized for the enclosure (EYERAYS rule).
+// Fingerprint: Params2.xy ~ 0 and |Params.xy| match the exact lens or the enclosure (+-2 %). `aa ac4 revproj 0|1|2|3|4` = off | ++ |
+// -- | +- | -+ (ini RevProj, default 0 until judged in the headset).
+std::atomic<int> revProj{1}; std::atomic<unsigned> rpPatched{}, rpMiss{}, rpSeen{}; std::atomic<bool> revProjLoose{false};   // `aa ac4 revprojloose on|off`
+bool revproj_patch(void* data, unsigned bytes) {
+    const int m = revProj.load(std::memory_order_relaxed);
+    if (!m || frameLens.load(std::memory_order_relaxed) != 1 || !eyeNow || !havePatch || bytes < 344 || engineProj[0] == 0 || exactRH.v[0][0] == 0) return false;
+    float p[6]; wc_read(p, static_cast<char*>(data) + 320, 24);
+    if (!std::isfinite(p[0] + p[1] + p[4] + p[5]) || !(std::fabs(p[0]) > 1e-3f && std::fabs(p[1]) > 1e-3f)) return false;
+    // REVPROJ v3 (PSPROBE 00:02, ps D67295D0): the engine DOES fill Params2 per eye (L +0.2285 / R -0.2285, -0.1969) with Params =
+    // the exact lens (-0.9416, -1.0174), but the exact lens centre is (0.2425, 0.1932) (EYERAYS, same session): 6 % short sideways
+    // = each eye's light pushed toward its own side, growing with distance. Keep the engine's signs, write the exact magnitudes.
+    if (std::fabs(p[4]) > 1e-4f || std::fabs(p[5]) > 1e-4f) {
+        const float exX = 1.f / std::fabs(exactRH.v[0][0]), exY = 1.f / std::fabs(exactRH.v[1][1]);
+        if (std::fabs(std::fabs(p[0]) / exX - 1.f) > .02f || std::fabs(std::fabs(p[1]) / exY - 1.f) > .02f) return false;   // not the exact lens's own params
+        const float cx = std::fabs(exactRH.v[2][0]), cy = std::fabs(exactRH.v[2][1]);
+        if (std::fabs(std::fabs(p[4]) / cx - 1.f) > .25f || (std::fabs(p[5]) > 1e-4f && std::fabs(std::fabs(p[5]) / cy - 1.f) > .25f)) { if (rpMiss.fetch_add(1) < 4) BVR_LOG("[ac4 revproj] offset %.4f %.4f too far from the exact lens centre %.4f %.4f - left", p[4], p[5], cx, cy); return false; }
+        const float sxs = (m == 2 || m == 4) ? -1.f : 1.f, sys = (m == 2 || m == 3) ? -1.f : 1.f;   // mode 1 keeps the engine's signs
+        const float o2[2] = {sxs * std::copysign(cx, p[4]), p[5] == 0.f ? 0.f : sys * std::copysign(cy, p[5])};
+        memcpy(static_cast<char*>(data) + 336, o2, 8); ++rpSeen;
+        if (rpPatched.fetch_add(1) < 4) BVR_LOG("[ac4 revproj] eye %d: engine offset %.4f %.4f -> exact %.4f %.4f (mode %d)", eyeNow < 0 ? 0 : 1, p[4], p[5], o2[0], o2[1], m);
+        return true;
+    }
+    const float ax = std::fabs(p[0]), ay = std::fabs(p[1]);
+    const float exX = 1.f / std::fabs(exactRH.v[0][0]), exY = 1.f / std::fabs(exactRH.v[1][1]);
+    const float enX = 1.f / std::fabs(engineProj[0]), enY = 1.f / std::fabs(engineProj[5]);
+    float sx, sy;
+    if (std::fabs(ax / exX - 1.f) < .02f && std::fabs(ay / exY - 1.f) < .02f) sx = sy = 1.f;
+    else if (std::fabs(ax / enX - 1.f) < .02f && std::fabs(ay / enY - 1.f) < .02f) { sx = exX / enX; sy = exY / enY; }
+    else if (revProjLoose.load(std::memory_order_relaxed) && std::fabs((ax / ay) / (exX / exY) - 1.f) < .03f) sx = sy = 1.f;   // REVPROJ v2: same aspect as a lens, other units: offset only
+    else { if (rpMiss.fetch_add(1) < 4) BVR_LOG("[ac4 revproj] params %.4f %.4f match neither the exact lens %.4f %.4f nor the enclosure %.4f %.4f - left", p[0], p[1], exX, exY, enX, enY); return false; }
+    ++rpSeen;
+    const float gx = (m == 2 || m == 4) ? -1.f : 1.f, gy = (m == 2 || m == 3) ? -1.f : 1.f;
+    const float o[6] = {p[0] * sx, p[1] * sy, p[2], p[3], gx * exactRH.v[2][0], gy * exactRH.v[2][1]};
+    memcpy(static_cast<char*>(data) + 320, o, 24);
+    if (rpPatched.fetch_add(1) < 4) BVR_LOG("[ac4 revproj] eye %d: params %.4f %.4f -> %.4f %.4f, offset %.4f %.4f (mode %d)", eyeNow < 0 ? 0 : 1, p[0], p[1], o[0], o[1], o[4], o[5], m);
+    return true;
+}
 // EYEDIR (2026-11-24, JJ: a ground layer "sort of changes as the camera angle changes, maybe it's a parallax normal" - in BOTH
 // lens modes). 52 game shaders read g_EyeDirection ($Globals c39, byte 624: the camera's AIM) instead of each pixel's own direction,
 // so a pure head turn changes how those surfaces look (AKN SUITGLOSS3, VR_ESSENTIALS §3). Mode 1: every constant upload whose c39
@@ -1018,7 +1099,7 @@ bool cb_patch_all(ID3D11Resource* r, void* d, unsigned n) {
     if (s && !s->hits.load(std::memory_order_relaxed)) { const uint32_t f = s->fails.load(std::memory_order_relaxed);
         if (f >= 32 && ((f - 32) & 63) != 0) { s->fails.store(f + 1, std::memory_order_relaxed); ++cbSkipped; return false; } }
     ++cbChecked;
-    const bool a = eyedir_patch(d, n), p = eyepos_cb(d, n); const bool any = eyerays_patch(r, d, n) || a || p;
+    const bool a = eyedir_patch(d, n), p = eyepos_cb(d, n), rp = revproj_patch(d, n); const bool any = eyerays_patch(r, d, n) || a || p || rp;
     if (s) { if (any) s->hits.store(1, std::memory_order_relaxed); else s->fails.fetch_add(1, std::memory_order_relaxed); }
     return any;
 }
@@ -1076,7 +1157,7 @@ void finish_frame_camera(void* cam) {
     Camera c{}; c.view = view_lh(eyeCam); c.projection = ex; memcpy(c.angles, a, sizeof c.angles); c.unitsPerMetre = worldScale.load();
     c.generation = generation; c.eye = e; c.width = c.inputWidth = w; c.height = c.inputHeight = h; c.valid = true; c.centred = false; c.jitterX = jx; c.jitterY = jy;
     c.afw = afwFrame;
-    if ((afwFrame || (loadFrame && loadAfw.load(std::memory_order_relaxed) && afw::on())) && w && h) {   // AFW (+ LOADAFW load frames): the drawn eye's lens (jittered + not) and the other eye's camera from the same head sample
+    if ((afwFrame || (loadFrame && loadAfw.load(std::memory_order_relaxed) && (afw::on() || afw::load_always()))) && w && h) {   // AFW (+ LOADAFW load frames): the drawn eye's lens (jittered + not) and the other eye's camera from the same head sample
         M unj = ex; unj.v[2][0] -= 2 * jx / float(w); unj.v[2][1] += 2 * jy / float(h);
         const int o = e ^ 1, oe = sameEye.load() ? 0 : o;
         alignas(16) float oc[16];
@@ -1313,7 +1394,12 @@ void frame_edge() {
         if (pd >= 4) { ++pHi; pLo = 0; } else if (pd < 3) { ++pLo; pHi = 0; } else pHi = 0;
         static unsigned tHi = 0, mLo = 0; tHi = pd >= 8 ? tHi + 1 : 0; mLo = pd >= 8 ? 0 : mLo + 1;   // v5: map-level terrain (>= 8; minimap <= 7) opens the menu (JJ: split for 0.5-1 s on entry)
         const bool mapCand = mapNow.load() ? pLo < 20 : pHi >= 3;
-        if (td >= thr) { ++textHi; textLo = 0; } else { ++textLo; textHi = 0; }
+        // MENUTEXT v9 (2026-11-26, JJ: "the camera snaps to another angle and back" at mission starts, in combat and chases; log: the
+        // detector flipped pause <-> gameplay up to 6 times in 3 s): mission / chase / desync text reaches 10-13 per frame (spikes 22),
+        // the pause screen 40, the map 14 (+ terrain). OPEN at thr (default 30, was 10), STAY open while >= min(thr, 10): hysteresis, so
+        // the map and a pause whose text dips keep today's closing rule.
+        const unsigned stay = std::min(thr, 10u);
+        if (td >= (menuNow.load() ? stay : thr)) { ++textHi; textLo = 0; } else { ++textLo; textHi = 0; }
         {   // MENUTEXT diag (2026-11-25: the map was not flagged although the census shows ~20 text draws per eye frame): every 2 s
             static unsigned dN = 0, dMin = ~0u, dMax = 0, dSum = 0, dHi = 0; static ULONGLONG dAt = 0; ++dN; dSum += td; dMin = std::min(dMin, td); dMax = std::max(dMax, td); if (td >= thr) ++dHi;
             const ULONGLONG t = GetTickCount64(); if (t - dAt >= 2000) { if (dAt) BVR_LOG("[ac4 menu] MENUTEXT diag: %u frames, text draws per frame min %u avg %.1f max %u, >= %u in %u | menu %d map %d recentLoad %d loading %d",
@@ -1484,12 +1570,15 @@ bool install() {
     set_runtime_from_ini();
     swprintf_s(settingsPath, L"%s\\ac4vr.ini", log::data_dir());
     eyeRays = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"EyeRays", 1, settingsPath)), 0, 4);
+    revProj = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"RevProj", 1, settingsPath)), 0, 4);
     eyePos = GetPrivateProfileIntW(L"AC4VR", L"EyePos", 1, settingsPath) != 0;
+    noCap = GetPrivateProfileIntW(L"AC4VR", L"NoCap", 1, settingsPath) != 0;
+    steadyHead = GetPrivateProfileIntW(L"AC4VR", L"SteadyHead", 1, settingsPath) != 0;
     loadRecentre = GetPrivateProfileIntW(L"AC4VR", L"LoadRecentre", 1, settingsPath) != 0;
     uiWide = std::clamp(GetPrivateProfileIntW(L"AC4VR", L"UiWide", 260, settingsPath) * .01f, 1.f, 4.f);
     menuZoom = std::clamp(GetPrivateProfileIntW(L"AC4VR", L"MenuZoom", 125, settingsPath) * .01f, 1.f, 3.f);
     menuTall = std::clamp(GetPrivateProfileIntW(L"AC4VR", L"MenuAspect", 1333, settingsPath) * .001f, .6f, 1.778f);
-    menuTextThr = unsigned(std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"MenuText", 10, settingsPath)), 0, 500));
+    menuTextThr = unsigned(std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"MenuText", 30, settingsPath)), 0, 500));
     vr::set_hud_menu_aspect(16.f / 9.f);
     { wchar_t t[32]{}; GetPrivateProfileStringW(L"AC4VR", L"HudBoxes", L"30 64 75 78", t, 32, settingsPath); int a = 30, b = 64, c = 75, d = 78;
       swscanf_s(t, L"%d %d %d %d", &a, &b, &c, &d); vr::set_hud_boxes(a * .01f, b * .01f, c * .01f, d * .01f); }
@@ -1554,6 +1643,7 @@ bool install() {
     load3d = GetPrivateProfileIntW(L"AC4VR", L"Load3D", 1, settingsPath) != 0;
     lensMode = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"LensMode", 2, settingsPath)), 1, 3);
     menuLens = GetPrivateProfileIntW(L"AC4VR", L"MenuLens", 1, settingsPath) != 0;
+    afw::set_load_always(GetPrivateProfileIntW(L"AC4VR", L"LoadAfwAlways", 0, settingsPath) != 0);
     loadAfw = GetPrivateProfileIntW(L"AC4VR", L"LoadAfw", 1, settingsPath) != 0; vr::set_load_synth_hook(loadAfw.load() ? &afw::synth_load : nullptr);   // LOADAFW
     cpuPin = GetPrivateProfileIntW(L"AC4VR", L"CpuPin", 1, settingsPath) != 0; if (cpuPin.load()) apply_cpu_pin(true);   // CPUPIN
     pauseHoldWant = GetPrivateProfileIntW(L"AC4VR", L"PauseHold", 1, settingsPath) != 0; vr::set_flat_hold(pauseHoldWant.load());
@@ -1741,6 +1831,9 @@ bool command(const char* args) {
     if (onoff("hold", holdOn) || onoff("branches", pauseBranches) || onoff("zerostep", zeroStep) || onoff("eyes", eyeApply) || onoff("sameeye", sameEye) || onoff("freeloads", freeLoads) || onoff("titlegate", titleGate) || onoff("fullview", forceFull) || onoff("lenshold", lensHold) || onoff("rayfix", rayFix) || onoff("cull", cullHead) || onoff("load3d", load3d) || onoff("cullfrust", cullFrust) || onoff("fovarg", fovArg)) return true;
     if (!_strnicmp(args, "raysign ", 8)) { raySign = std::clamp(atoi(args + 8), -1, 1); BVR_LOG("[ac4 rayfix] offset sign %d", raySign.load()); return true; }
     if (!_strnicmp(args, "cullscale ", 10)) { cullScale = std::clamp(float(atof(args + 10)), .5f, 3.f); BVR_LOG("[ac4 cull] fov tangent scale %.2f", cullScale.load()); return true; }
+    if (!_stricmp(args, "revprojloose on") || !_stricmp(args, "revprojloose off")) { revProjLoose = !_stricmp(args, "revprojloose on"); BVR_LOG("[ac4 revproj] loose match %s", revProjLoose.load() ? "on" : "off"); return true; }
+    if (!_strnicmp(args, "revproj", 7)) { if (args[7] == ' ' && isdigit((unsigned char)args[8])) { revProj = std::clamp(atoi(args + 8), 0, 4); wchar_t t[8]; swprintf_s(t, L"%d", revProj.load()); WritePrivateProfileStringW(L"AC4VR", L"RevProj", t, settingsPath); }
+        BVR_LOG("[ac4 revproj] mode %d | uploads matched %u, patched %u, unmatched %u", revProj.load(), rpSeen.load(), rpPatched.load(), rpMiss.load()); return true; }
     if (!_strnicmp(args, "eyerays ", 8) && isdigit((unsigned char)args[8])) { eyeRays = std::clamp(atoi(args + 8), 0, 4); wchar_t t[8]; swprintf_s(t, L"%d", eyeRays.load());
         WritePrivateProfileStringW(L"AC4VR", L"EyeRays", t, settingsPath); unsigned u, mp, pt; bvr::frame_inspector::cb_patch_counts(&u, &mp, &pt);
         BVR_LOG("[ac4 eyerays] mode %d | axes seen %u, patched %u, ratio misses %u | constant uploads checked %u, maps %u, changed %u", eyeRays.load(), erSeen.load(), erPatched.load(), erRatioMiss.load(), u, mp, pt); return true; }
@@ -1790,6 +1883,12 @@ bool command(const char* args) {
         BVR_LOG("[ac4 window] %s, screen %.2f m away, %.2f m wide", on ? "ON" : "off", cd, cw); return true; }
     if (!_stricmp(args, "loadrecentre on") || !_stricmp(args, "loadrecentre off")) { loadRecentre = !_stricmp(args, "loadrecentre on"); WritePrivateProfileStringW(L"AC4VR", L"LoadRecentre", loadRecentre ? L"1" : L"0", settingsPath);
         BVR_LOG("[ac4 load] LOADRECENTRE %s", loadRecentre ? "on" : "off"); return true; }
+    if (!_stricmp(args, "steadyhead on") || !_stricmp(args, "steadyhead off")) { steadyHead = !_stricmp(args, "steadyhead on"); WritePrivateProfileStringW(L"AC4VR", L"SteadyHead", steadyHead ? L"1" : L"0", settingsPath);
+        BVR_LOG("[ac4 steadyhead] %s", steadyHead.load() ? "on: heading from forward + up (steady when the game camera looks down)" : "off: heading from the flattened forward row"); return true; }
+    if (!_stricmp(args, "samecam on") || !_stricmp(args, "samecam off")) { sameCam = !_stricmp(args, "samecam on"); BVR_LOG("[ac4 samecam] %s", sameCam.load() ? "on: both eyes at the head position" : "off"); return true; }
+    if (!_stricmp(args, "nocap on") || !_stricmp(args, "nocap off")) { noCap = !_stricmp(args, "nocap on"); WritePrivateProfileStringW(L"AC4VR", L"NoCap", noCap ? L"1" : L"0", settingsPath);
+        BVR_LOG("[ac4 nocap] %s (deadlines cleared %u)", noCap ? "on: the game's ~64 fps frame cap is off" : "off: the game's own frame cap", capClears.load()); return true; }
+    if (!_stricmp(args, "nocap")) { BVR_LOG("[ac4 nocap] %s, deadlines cleared %u", noCap.load() ? "on" : "off", capClears.load()); return true; }
     if (!_stricmp(args, "eyepos on") || !_stricmp(args, "eyepos off")) { eyePos = !_stricmp(args, "eyepos on"); WritePrivateProfileStringW(L"AC4VR", L"EyePos", eyePos ? L"1" : L"0", settingsPath);
         BVR_LOG("[ac4 eyepos] %s (frame-start writes %u, camera-system writes %u)", eyePos ? "on: each eye's own position for the engine's lighting constants" : "off", eyePosWrites.load(), eyePosSys.load()); return true; }
     if (!_strnicmp(args, "camoff ", 7)) {   // EDWARDOFF (2026-11-25): live A/B of the panel's camera offset on the loading hologram (not saved)
@@ -1798,6 +1897,8 @@ bool command(const char* args) {
     if (!_stricmp(args, "recentre")) { recentre = true; BVR_LOG("[ac4 load] recentre requested (command)"); return true; }
     if (!_stricmp(args, "loadrec on")) { loadRec = true; BVR_LOG("[ac4 loadrec] armed for the next load"); return true; }
     if (!_stricmp(args, "cbskip on") || !_stricmp(args, "cbskip off")) { cbSkip = !_stricmp(args, "cbskip on"); BVR_LOG("[ac4 perf] CBSKIP %s (checked %u, skipped %u)", cbSkip.load() ? "on" : "off", cbChecked.load(), cbSkipped.load()); return true; }
+    if (!_stricmp(args, "loadalways on") || !_stricmp(args, "loadalways off")) { const bool v = !_stricmp(args, "loadalways on"); afw::set_load_always(v); loadSynthLast = -1; WritePrivateProfileStringW(L"AC4VR", L"LoadAfwAlways", v ? L"1" : L"0", settingsPath);
+        BVR_LOG("[ac4 load] LOADALWAYS %s", v ? "on: loading screens pair both eyes from ONE frame even with the panel AFW off" : "off: loading screens follow the panel AFW switch"); return true; }
     if (!_stricmp(args, "loadafw on") || !_stricmp(args, "loadafw off")) { loadSynthLast = -1; loadAfw = !_stricmp(args, "loadafw on"); WritePrivateProfileStringW(L"AC4VR", L"LoadAfw", loadAfw ? L"1" : L"0", settingsPath); vr::set_load_synth_hook(loadAfw.load() ? &afw::synth_load : nullptr); return true; }
     if (!_stricmp(args, "cpupin on") || !_stricmp(args, "cpupin off")) { cpuPin = !_stricmp(args, "cpupin on"); WritePrivateProfileStringW(L"AC4VR", L"CpuPin", cpuPin ? L"1" : L"0", settingsPath); apply_cpu_pin(cpuPin.load()); return true; }
     if (!_stricmp(args, "wcread on") || !_stricmp(args, "wcread off")) { wcRead = !_stricmp(args, "wcread on"); BVR_LOG("[ac4 perf] WCREAD %s", wcRead.load() ? "on: streaming loads for mapped constant reads" : "off: plain reads"); return true; }
@@ -1897,11 +1998,15 @@ void recenter() { recentre = true; dlss::reset(); afw::reset(); }
 int present_eye() { return renderEye; }
 bool camera_axes(float eye[9], float game[9], float pos[3]) { return camera_axes_impl(eye, game, pos); }   // MATCAP
 int render_eye() { return eyeNow; }
+bool lens_shift(float out[2]) {
+    if (frameLens.load(std::memory_order_relaxed) != 1 || !eyeNow || !havePatch || exactRH.v[0][0] == 0) return false;
+    out[0] = exactRH.v[2][0]; out[1] = exactRH.v[2][1]; return true;
+}
 // MARKEREYES (B10): the visible anchors of the last two HUD layer frames (world point + layer / stage NDC), deduplicated.
 int marker_anchors(float (*out)[5], int maxN) {
     const unsigned f = uiLayerCalls.load(); int n = 0;
     AcquireSRWLockShared(&anchorLock);
-    for (int i = 0; i < 64 && n < maxN; ++i) { const Anchor& a = anchors[i];
+    for (int i = 0; i < 256 && n < maxN; ++i) { const Anchor& a = anchors[i];
         if (!a.on || a.which != 0 || f - a.frame > 2) continue;
         bool dup = false; for (int j = 0; j < n; ++j) { const float dx = out[j][0] - a.w[0], dy = out[j][1] - a.w[1], dz = out[j][2] - a.w[2]; if (dx * dx + dy * dy + dz * dz < .04f) { dup = true; break; } }
         if (!dup) { out[n][0] = a.w[0]; out[n][1] = a.w[1]; out[n][2] = a.w[2]; out[n][3] = a.ndc[0]; out[n][4] = a.ndc[1]; ++n; } }
@@ -1919,6 +2024,33 @@ bool eye_ndc(const float w[3], float out[2], float* sx, float* sy) {
     const float g11 = 1.f / std::tan(sysFov * .5f), g00 = g11 / (16.f / 9.f);
     if (sx) *sx = current.projection.v[0][0] / g00; if (sy) *sy = current.projection.v[1][1] / g11;
     return true;
+}
+// MARKERCARD (2026-11-27, JJ: "make it so the HUD markers don't rotate with head movement"; VR_WORLD_MARKERS_GUIDE §5b shortcut +
+// §5c): the piece's stage NDC p is placed on an upright card at the marker's world point W facing the head-free game camera's
+// POSITION, scaled so the game camera sees the game's own layout (world units per stage NDC = depth / stage P00, P11). Per eye:
+// clip = K0 + p.x Kx + p.y Ky with K0 = VP (W - a.x kx R - a.y ky U, 1), Kx = VP (kx R, 0), Ky = VP (ky U, 0); a = the anchor on the stage.
+bool marker_card(const float w[3], float ax, float ay, float k[3][4]) {
+    if (!eyeNow || !current.valid || !haveGame || !(sysFov > .1f && sysFov < 3.f)) return false;
+    const V3 W{w[0], w[1], w[2]}, C{gameMatrix[12], gameMatrix[13], gameMatrix[14]}, F = norm(V3{gameMatrix[4], gameMatrix[5], gameMatrix[6]}), Rg{gameMatrix[0], gameMatrix[1], gameMatrix[2]};
+    const V3 d{W.x - C.x, W.y - C.y, W.z - C.z}; const float depth = d.x * F.x + d.y * F.y + d.z * F.z; if (depth < .1f) return false;
+    const float g11 = 1.f / std::tan(sysFov * .5f), g00 = g11 / (16.f / 9.f), kx = depth / g00, ky = depth / g11;
+    // JJ 2026-11-27: "not just upright, but doesn't rotate on its y-axis either, unless the camera rotates" -> the card faces the game
+    // camera's HEADING (level), never the eye or the camera's position: only a game-camera turn turns it (§5b, not §5c).
+    V3 n = norm(V3{-F.x, -F.y, 0}); if (std::fabs(F.x) + std::fabs(F.y) < 1e-3f) n = norm(V3{-gameMatrix[8], -gameMatrix[9], 0});
+    V3 R = norm(cross(V3{0, 0, 1}, n)); if (R.x * Rg.x + R.y * Rg.y + R.z * Rg.z < 0) R = mulv(R, -1);
+    V3 U = norm(cross(n, R)); if (U.z < 0) U = mulv(U, -1);
+    const math::M v = math::mul(current.view, current.projection);
+    auto clip = [&](V3 p, float h, float* o) { for (int j = 0; j < 4; ++j) o[j] = p.x * v.v[0][j] + p.y * v.v[1][j] + p.z * v.v[2][j] + h * v.v[3][j]; };
+    const V3 base = add(W, add(mulv(R, -ax * kx), mulv(U, -ay * ky)));
+    clip(base, 1, k[0]); clip(mulv(R, kx), 0, k[1]); clip(mulv(U, ky), 0, k[2]);
+    return true;
+}
+// GODRAYS: this eye frame's view x projection (row-vector, as the game's cb rows), its inverse and the eye position.
+bool eye_view_proj(float vp[16], float inv[16], float pos[3]) {
+    if (!eyeNow || !current.valid) return false;
+    const math::M v = math::mul(current.view, current.projection); math::M iv{}; if (!math::inverse(v, iv)) return false;
+    for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { vp[i * 4 + j] = v.v[i][j]; inv[i * 4 + j] = iv.v[i][j]; }
+    float e[9], g[9]; return camera_axes_impl(e, g, pos);
 }
 float world_scale() { return worldScale.load(); }
 bool level_horizon() { return !keepPitch; }

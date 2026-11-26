@@ -157,7 +157,19 @@ bool motion(Set& s,const native::Camera& c,ID3D11ShaderResourceView* depth,bool 
  auto* os=oldSrv.Get();auto* ob=oldCb.Get();ID3D11UnorderedAccessView* ou[]={oldUav[0].Get(),oldUav[1].Get()};context->CSSetShader(oldShader.Get(),nullptr,0);context->CSSetShaderResources(0,1,&os);context->CSSetConstantBuffers(0,1,&ob);context->CSSetUnorderedAccessViews(0,2,ou,nullptr);
  s.previousProjection=unjittered;return true;
 }
-void failure(const char* reason){running=false;fault=true;++fallbacks;BVR_LOG("[aa DLSS] stopped: %s; stock scene retained until restart",reason);}
+ULONGLONG faultAt{};unsigned retries{};ULONGLONG retryWindow{};
+void failure(const char* reason){running=false;fault=true;faultAt=GetTickCount64();++fallbacks;BVR_LOG("[aa DLSS] stopped: %s; stock scene until the retry in 5 s",reason);}
+// DLSSRETRY (2026-11-27, JJ: "why is my mid-ground resolution gone down?"; log 00:08:21: one helper answer with status -12, then
+// "input ownership timeout" stopped DLSS for the rest of the session). 5 s after a stop, clear the fault and restart both eye histories;
+// at most 4 retries a minute (a persistent fault stays stopped). `aa dlss reset` also retries at once.
+void retry_after_fault(bool now){
+ if(!fault)return;const ULONGLONG t=GetTickCount64();if(t-retryWindow>60000){retryWindow=t;retries=0;}
+ if(!now&&(t-faultAt<5000||retries>=4))return;
+ ++retries;fault=false;++resetEpoch;pending[0].valid=false;pending[1].valid=false;
+ /* DLSSRETRY v2: the stop leaves the shared pictures' keyed mutexes out of step ("input ownership timeout" on every retry, 00:29-00:30):
+    drop both sets so ensure_sets builds fresh ones and bumps the generation, which makes the helper reopen them */
+ sets[0].texture[0].Reset();sets[1].texture[0].Reset();
+ BVR_LOG("[aa DLSS] DLSSRETRY: restarting after the stop with fresh shared pictures (%u this minute)",retries);}
 // DLSSRECOVER (2026-11-27, JJ: after the pause screen "low resolution as if DLSS wasn't working"; log: "overlap pair evaluation rejected"
 // in the pause screen while the helper reported status 0 throughout): a rejected overlap answer drops THAT pair (stock picture, history
 // reset) and logs which check failed; only more than 5 within 10 s stop DLSS for the session.
@@ -287,6 +299,7 @@ int mode(){return requested;}
 bool active(){return running&&!fault;}
 bool jitter(unsigned generation,unsigned w,unsigned h,float&x,float&y){x=y=0;if(!active()||!mode()||!w||!h)return false;const unsigned count=sets[0].ow&&sets[0].rw?jitter_period(sets[0].ow,sets[0].rw):8;const unsigned phase=generation%count+1;x=halton(phase,2)-.5f;y=halton(phase,3)-.5f;return true;}
 bool process(ID3D11DeviceContext* ctx,const native::Camera& c,ID3D11Texture2D* scene,ID3D11ShaderResourceView* depth,ID3D11Texture2D* out,bool deferLeftAllowed){
+ retry_after_fault(false);
  if((!c.eye||c.afw)&&pending[0].valid)complete_left(out,false); // interrupted pair: finish ownership before reuse
  const auto epoch=resetEpoch.load();if(epoch!=seenEpoch){seenEpoch=epoch;resetPending=true;for(auto& s:sets)s.previousValid=false;}
  if(c.afw){rollback=false;leftAccepted=false;const bool accepted=mode()&&!fault&&c.valid&&depth&&evaluate(c,scene,depth,out,mode(),false);running=accepted;resetPending=!accepted;if(!accepted){++fallbacks;if(!depth)++noDepth;for(auto& s:sets)s.previousValid=false;}return accepted;}
@@ -302,7 +315,7 @@ bool finish_left(ID3D11DeviceContext*,ID3D11Texture2D* output){return complete_l
 bool left_pending(){return pending[0].valid;}
 bool overlap(){return overlapEnabled;}
 void set_overlap(bool value,bool persist){overlapEnabled=value;if(persist&&settings[0])WritePrivateProfileStringW(L"AC4VR",L"DLSSOverlap",value?L"1":L"0",settings);BVR_LOG("[aa DLSS] native transfer %s (applies at next LEFT)",value?"overlap":"synchronous safe");}
-void reset(){++resetEpoch;running=false;}
+void reset(){++resetEpoch;running=false;retry_after_fault(true);}
 void shutdown(){
  reset();if(device&&context)finish.wait(device.Get(),context.Get(),2000);for(auto& s:sets)s=Set{};shader.Reset();constants.Reset();inputFence.Reset();outputFence.Reset();fenceContext.Reset();
  if(finish.query)finish.query->Release();if(finish.c4)finish.c4->Release();if(finish.fence)finish.fence->Release();if(finish.ev)CloseHandle(finish.ev);finish={};
@@ -316,7 +329,7 @@ void status(){char line[768]{};status_line(line,sizeof(line));BVR_LOG("[aa DLSS]
 void prewarm(ID3D11Device* d){if(d&&mode()&&!initTried)start(d);}
 void draw_ui(){
  const char* modes[]={"Off","DLAA","DLSS Ultra Quality","DLSS Quality","DLSS Balanced","DLSS Performance"};int selected=mode();if(ImGui::Combo("Anti-aliasing / upscale",&selected,modes,6))set_mode(selected);
- ImGui::Text("DLSS: %s",!mode()?"off; stock rendering":active()?"evaluating independent eye histories":fault?"failed; stock rendering, restart required":"waiting for native scene depth");
+ ImGui::Text("DLSS: %s",!mode()?"off; stock rendering":active()?"evaluating independent eye histories":fault?"stopped; retrying in a few seconds":"waiting for native scene depth");
  if(shared)ImGui::Text("Input %ux%u / DLSS output %ux%u",shared->renderW,shared->renderH,shared->outW,shared->outH);
  ImGui::TextWrapped("Restart the game after changing this. Fast-moving objects can smear slightly.");
  if(!scene::test_options())return;

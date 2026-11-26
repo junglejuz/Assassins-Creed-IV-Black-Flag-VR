@@ -64,7 +64,7 @@ the mod and the shortcuts and puts back anything the installer moved aside.
 |---|---|
 | "The headset could not be asked for its picture size" | Start your PC VR software and connect the headset first, then start the shortcut again. |
 | The game starts flat on the monitor | Start it with the VR shortcut, not from Steam. Check that no 3D-vision fix or ReShade was copied back into the game folder. |
-| The installer says the game is a different version | The mod only works with the current Steam version of the game. Run Steam's "Verify integrity of game files" and install again (since 0.1.1 a 4 GB-patched or unpatched copy is fine). If it still stops, open an issue with the yellow line the installer shows. |
+| The installer says the game is a different version | The mod only works with the current Steam version of the game. Run Steam's "Verify integrity of game files" and install again (since 0.1.2 the untouched Steam file is accepted, as well as a 4 GB-patched copy). If it still stops, open an issue with the yellow line the installer shows. |
 | Ubisoft Connect asks you to sign in | That is the game's own launcher; sign in and the game continues into VR. |
 
 ## More pictures

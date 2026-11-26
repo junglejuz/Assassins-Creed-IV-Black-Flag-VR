@@ -15,10 +15,12 @@ param([string]$GameDir, [string]$DataDir, [switch]$Yes, [switch]$NoShortcuts)
 $Mod = @{
     Name        = "Assassin's Creed IV Black Flag VR"
     Exe         = 'AC4BFSP.exe'
-    ExeSha256   = '732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD'   # Steam build the mod was made for (as JJ has it)
-    # Same build with the large-address flag cleared and the header checksum zeroed: 4GB patch tools change only those two
-    # fields, so an unpatched or re-patched copy of the same Steam build matches this (2026-11-26, player report).
-    ExeCoreSha  = 'A61B5AA88C838CF100840F206FFD3F9DD762DB466E496A222D685955CD055D4B'
+    # Steam build 11650134 as Steam installs it (first), and JJ's development copy (a 2023 frame-cap patch: 13 bytes in the game
+    # timer; the mod now removes that cap itself, NOCAP). Code is identical everywhere else (byte diff 2026-11-26).
+    ExeSha256   = @('BC11AD7924E1ECA7363EE86AA3332C05386D0A05896C0B7370131DAEE9AB5150', '732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD')
+    # The same files with the large-address flag cleared and the header checksum zeroed: 4GB patch tools change only those two
+    # fields, so an unpatched or re-patched copy of the same Steam build matches one of these (2026-11-26, player report).
+    ExeCoreSha  = @('A987338007B1B66DD1E804B2505A6B4D7E4CA3E7EAF1C4130DA500844A4A30BF', 'A61B5AA88C838CF100840F206FFD3F9DD762DB466E496A222D685955CD055D4B')
     SteamFolder = "Assassin's Creed IV Black Flag"                                          # under steamapps\common
     Backup      = 'BlackFlagVR_backup'                                                       # in the game folder
 }
@@ -88,14 +90,14 @@ $exeHash = (Get-FileHash -LiteralPath $exePath).Hash
 $exeBytes = [IO.File]::ReadAllBytes($exePath)
 $pe = [BitConverter]::ToInt32($exeBytes, 0x3C)
 $laa = ([BitConverter]::ToUInt16($exeBytes, $pe + 22) -band 0x20) -ne 0
-if ($exeHash -ne $Mod.ExeSha256) {
+if ($exeHash -notin $Mod.ExeSha256) {
     # Compare without the large-address flag and the header checksum (the only fields a 4GB patch tool changes).
     $core = [byte[]]$exeBytes.Clone()
     $c = [BitConverter]::ToUInt16($core, $pe + 22) -band 0xFFDF; $core[$pe + 22] = $c -band 0xFF; $core[$pe + 23] = $c -shr 8
     for ($i = 0; $i -lt 4; $i++) { $core[$pe + 88 + $i] = 0 }
     $sha = [Security.Cryptography.SHA256]::Create()
     $coreHash = -join ($sha.ComputeHash($core) | ForEach-Object { $_.ToString('X2') })
-    if ($coreHash -ne $Mod.ExeCoreSha) {
+    if ($coreHash -notin $Mod.ExeCoreSha) {
         Say "  AC4BFSP.exe: $([math]::Round($exeBytes.Length / 1MB, 1)) MB, dated $((Get-Item -LiteralPath $exePath).LastWriteTime.ToString('yyyy-MM-dd')), SHA256 $exeHash" Yellow
         Fail "this copy of the game is a different version from the one the mod was made for (the current Steam version, AC4BFSP.exe dated 2023-11-15). If Steam's 'Verify integrity of game files' does not help, please send the yellow line above to the mod page. Nothing was changed."
     }

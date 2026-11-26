@@ -538,7 +538,8 @@ void install() {
     g_mode=GetPrivateProfileIntW(L"AC4VR",L"AFWMode",2,g_settings);if(g_mode<1||g_mode>3)g_mode=2;   // ACB D13 (JJ 2026-11-23): previous-frame warp ghosts least
 }
 bool synth(ID3D11DeviceContext* c,int eye,ID3D11Texture2D* drawn,ID3D11Texture2D* other){return synth_internal(c,eye,drawn,other);}
-bool synth_load(ID3D11DeviceContext* c,int eye,ID3D11Texture2D* drawn,ID3D11Texture2D* other){if(!g_on.load(std::memory_order_relaxed))return false;/* LOADFOLLOW 2026-11-25 (JJ: loading screens use the panel method): AFW off = no rebuild */t_loadSynth=true;const bool ok=synth_internal(c,eye,drawn,other);t_loadSynth=false;return ok;}   // LOADAFW
+std::atomic<bool> g_loadAlways{false};   /* JJ 2026-11-27: severe ghosting on the running figure - DLSS in both eyes preferred */void set_load_always(bool v){g_loadAlways=v;}bool load_always(){return g_loadAlways.load(std::memory_order_relaxed);}
+bool synth_load(ID3D11DeviceContext* c,int eye,ID3D11Texture2D* drawn,ID3D11Texture2D* other){if(!g_on.load(std::memory_order_relaxed)&&!g_loadAlways.load(std::memory_order_relaxed))return false;/* LOADFOLLOW 2026-11-25 (JJ: loading screens use the panel method): AFW off = no rebuild */t_loadSynth=true;const bool ok=synth_internal(c,eye,drawn,other);t_loadSynth=false;return ok;}   // LOADAFW
 void reset(){++g_resetEpoch;}
 void release(){drop_sized();if(g_keyU)g_keyU->Release();if(g_keyS)g_keyS->Release();if(g_key)g_key->Release();g_keyU=nullptr;g_keyS=nullptr;g_key=nullptr;g_rw=g_rh=0;reset_history();}
 bool on() { return g_on.load(std::memory_order_relaxed); }

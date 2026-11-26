@@ -47,7 +47,7 @@ void section_picture(PanelApi& a) {
         char subs[5][32]; const char* sp[5];
         for (int q = 1; q <= 5; ++q) { unsigned w, h; a.picture_for(q, pct, w, h); std::snprintf(subs[q - 1], 32, "%u x %u", w, h); sp[q - 1] = subs[q - 1]; }
         int sel = std::clamp(next, 1, 5) - 1;
-        if (th::choice_row("##dq", "DLSS mode", "Left: sharpest. Right: most pictures per second.", kDlssNames, sp, 5, &sel)) { a.store_picture(sel + 1, pct); std::snprintf(a.note(), 160, "DLSS %s FROM THE NEXT START", kDlssNames[sel]); }
+        if (th::choice_row("##dq", "DLSS mode", "Left: sharpest. Right: most pictures per second. Applies at the next start.", kDlssNames, sp, 5, &sel)) { a.store_picture(sel + 1, pct); std::snprintf(a.note(), 160, "DLSS %s FROM THE NEXT START", kDlssNames[sel]); }
         static const int ids[]{0, 13, 11, 5}; static const char* mn[]{"Automatic", "Sharpest", "Sharp", "Fastest"}; static const char* ms[]{"recommended", "model M", "model K", "model E"};
         int cur = 0; for (int i = 0; i < 4; ++i) if (a.dlss_preset() == ids[i]) cur = i;
         const int forced = a.driver_preset();

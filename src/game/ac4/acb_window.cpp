@@ -102,7 +102,7 @@ DWORD WINAPI boot_text(void* p) {
 }
 void bind_game_window(HWND h) {
     if (gameWindow) return;
-    if (HANDLE t = CreateThread(nullptr, 0, &boot_text, h, 0, nullptr)) CloseHandle(t);
+    // BOOTTEXT removed (JJ 2026-11-27: "remove the game is loading screen that we added earlier"); boot_text() kept unused.
     gameWindow = h; fit_desktop(h);
     if (!oldProc) oldProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(h, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&focus_proc)));
     BVR_LOG("[ac4 window] game window %p: engine sees %ux%u, desktop window fitted to the eye shape", h, renderW, renderH);

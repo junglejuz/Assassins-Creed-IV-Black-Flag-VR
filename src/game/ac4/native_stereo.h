@@ -39,10 +39,13 @@ bool menu_ui_shift(unsigned w, unsigned h, float& dx, float& dy); // AC4VR MENUS
 int task_frame_kind(); // AC4VR B6: 0 held (left) frame, 1 update (right) frame while holding, -1 not holding
 int marker_anchors(float (*out)[5], int maxN);   // AC4VR B10 MARKEREYES
 bool eye_ndc(const float w[3], float out[2], float* sx, float* sy);
+bool marker_card(const float w[3], float ax, float ay, float k[3][4]);
+bool eye_view_proj(float vp[16], float inv[16], float pos[3]);   // AC4VR GODRAYS: this eye frame's VP (row-vector rows), inverse, eye position   // AC4VR MARKERCARD: stage NDC -> this eye's clip on an upright card
 bool camera_axes(float eye[9], float game[9], float pos[3]);   // AC4VR MATCAP: eye camera vs head-free game camera axes (right, forward, up), eye frames only
 bool load_capture_due();
 bool loading();   // AC4VR: between StartLoadingEvent and EndLoadingEvent   // AC4VR LOADREC: true once, 1.5 s into an armed load
 int render_eye();   // AC4VR: eye of the frame being rendered now (-1 L, +1 R, 0 flat)
+bool lens_shift(float out[2]);   // AC4VR LIGHTFIX: this eye frame's exact-lens centre terms (P20, P21); false = centred / flat / not patched
 bool command(const char* args); // ACBVR live test switches ("aa acb ...")
 bool lens_remap(int eye,float out[4]); // R17 HAZEFIX (ACBVR)
 }

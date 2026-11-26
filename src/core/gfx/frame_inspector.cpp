@@ -1445,7 +1445,7 @@ void draw_args(bool* indexed, unsigned* start, int* base) { if (indexed) *indexe
 void set_map_ptr_tracking(bool on) { g_mapPtrArmed.store(on); }
 // MAPSCOPE (AC4VR 2026-11-25 audit P2): map-pointer tracking only inside the UI step (the HUD vertex data is mapped there); outside it
 // every Map of every resource (> 460 k/s) paid GetType + GetDesc + a table scan. scoped=false = always armed (old).
-std::atomic<bool> g_mapPtrScoped{true}, g_mapPtrWanted{false};
+std::atomic<bool> g_mapPtrScoped{false}, g_mapPtrWanted{false};   // default OFF (JJ 2026-11-25: markers detaching; first suspect) - `aa fx mapscope on` to try
 void set_map_ptr_scoped(bool scoped) { g_mapPtrScoped.store(scoped); if (!scoped && g_mapPtrWanted.load()) g_mapPtrArmed.store(true); }
 void map_ptr_want(bool want) { g_mapPtrWanted.store(want); if (!g_mapPtrScoped.load()) g_mapPtrArmed.store(want); }
 void map_ptr_scope(bool inside) { if (g_mapPtrScoped.load(std::memory_order_relaxed) && g_mapPtrWanted.load(std::memory_order_relaxed)) g_mapPtrArmed.store(inside, std::memory_order_relaxed); }

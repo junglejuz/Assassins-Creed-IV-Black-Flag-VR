@@ -19,6 +19,8 @@ bool synth(ID3D11DeviceContext*,int,ID3D11Texture2D*,ID3D11Texture2D*);
 bool synth_load(ID3D11DeviceContext*,int,ID3D11Texture2D*,ID3D11Texture2D*);   // LOADAFW: same rebuild for load frames, AFW on or off
 bool fixture(ID3D11DeviceContext*,ID3D11ShaderResourceView*);
 void install();          // registers the core's eye-synth hook
+void set_load_always(bool v);   // LOADALWAYS (2026-11-27): load frames rebuilt even with the panel AFW off
+bool load_always();
 bool on();               // AFW chosen (live switch; the game thread reads it per frame)
 void set_on(bool on);
 int mode();

@@ -500,7 +500,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             }
             if (status == 0) {
                 // Wait on the CPU until input copy/release has run. A timeout rejects the request before serve.
-                const ULONGLONG deadline = GetTickCount64() + 100;
+                const ULONGLONG deadline = GetTickCount64() + 1000;   // DLSSWAIT (2026-11-27): was 100 ms - a 120-130 ms game hitch (streaming) returned -12 and stopped DLSS
                 while (fences && fenceIn->GetCompletedValue() < serial) {
                     const ULONGLONG now = GetTickCount64();
                     if (now >= deadline || FAILED(fenceIn->SetEventOnCompletion(serial, fenceEv))) { ++sh->fenceWaitTimeouts; status=-12; break; }

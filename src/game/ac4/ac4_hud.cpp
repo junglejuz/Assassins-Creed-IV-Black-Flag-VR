@@ -39,7 +39,7 @@ std::atomic<bool> menuEyes{true}; std::atomic<unsigned> menuEyeBinds{};
 // card), and the runtime shows the sheet on the room-fixed menu quad: fusable, steady, sharp; size = the panel's pause size slider.
 // The hologram room behind stays in the eyes. `aa hud menusheet on|off` (ini MenuSheet, default on).
 std::atomic<bool> menuSheet{true};
-std::atomic<unsigned> scopes{}, subs{}, sheetFrames{}, otherBinds{};
+std::atomic<unsigned> scopes{}, subs{}, sheetFrames{}, otherBinds{}, multiUi{};
 thread_local int depth = 0;
 thread_local uintptr_t rets[32]; thread_local int top = 0;
 // FINALONLY (minimap round map missing on the sheet): only the scene's final picture is substituted, identified as the render
@@ -52,7 +52,7 @@ void note_final_target() {
     if (!rtv) return; ID3D11Resource* r = nullptr; rtv->GetResource(&r); rtv->Release();
     if (r) { if (finalRes) finalRes->Release(); finalRes = r; }
 }
-extern "C" void __cdecl ac4hud_push(uintptr_t ret) { if (top < 32) rets[top] = ret; ++top; if (depth++ == 0) { note_final_target(); bvr::frame_inspector::set_cb_shadow(true); bvr::frame_inspector::map_ptr_scope(true); } }   // B10: the UI's constants are copied only during the UI pass (MARKEREYES)
+extern "C" void __cdecl ac4hud_push(uintptr_t ret) { if (top < 32) rets[top] = ret; ++top; if (depth++ == 0) { ++scopes; note_final_target(); bvr::frame_inspector::set_cb_shadow(true); bvr::frame_inspector::map_ptr_scope(true); } }   // B10: the UI's constants are copied only during the UI pass (MARKEREYES)
 void ui_scope_ended();
 extern "C" uintptr_t __cdecl ac4hud_pop() { --depth; --top; if (depth == 0) { ui_scope_ended(); bvr::frame_inspector::set_cb_shadow(false); bvr::frame_inspector::map_ptr_scope(false); } return top >= 0 && top < 32 ? rets[top] : 0; }
 void* origA{}; void* origB{};
@@ -365,6 +365,11 @@ void on_present(IDXGISwapChain* sc) {
     depthReady = depthThisFrame; depthThisFrame = false; finalSeenThisFrame = false;
     if (!immCtx && sc) { ID3D11Device* dv = nullptr; if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dv)))) { dv->GetImmediateContext(&immCtx); dv->Release(); } }
     if (usedThisFrame) ++sheetFrames;
+    {   // UIPASSES (2026-11-27, marker flicker + minimap brighter at the same moment): presents whose frame ran the UI step more than
+        // once (the sheet drawn twice = translucent pieces brighter) are logged (first 20, then a count per status).
+        static unsigned lastScopes = 0; static ULONGLONG at = 0; const unsigned sc = scopes.load(), d = sc - lastScopes; lastScopes = sc;
+        if (d > 6) { const unsigned k = multiUi.fetch_add(1);   /* the UI step normally runs 6 scopes a frame */ if (k < 20) BVR_LOG("[ac4 hud] UIPASSES: %u UI steps in one frame (eye %d, sheet cleared %d)", d, ::bvr::aa::native::render_eye(), int(clearedThisFrame)); }
+        (void)at; }
     usedLastFrame = usedThisFrame; usedThisFrame = false; clearedThisFrame = false;
 }
 bool command(const char* a) {

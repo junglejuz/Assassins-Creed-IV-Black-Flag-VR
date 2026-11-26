@@ -234,6 +234,22 @@ bool matcap_draw(ID3D11DeviceContext* ctx, unsigned count) {
       ctx->PSSetConstantBuffers(0, 1, &b); }
     b->Release(); ++mcDraws; return true;
 }
+// HSDSDUMP (2026-11-27, moon rays: the light volume is placed by a domain shader our hooks never saw - hash 00000000): hull, domain and
+// geometry shaders are hashed like VS / PS and ALWAYS saved to captures\shaders (there are few), logged once each.
+using CreateHS_t = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11HullShader**);
+using CreateDS_t = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11DomainShader**);
+using CreateGS_t = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11GeometryShader**);
+CreateHS_t createHSO{}; CreateDS_t createDSO{}; CreateGS_t createGSO{}; std::atomic<unsigned> stageShaders{};
+void note_stage(const char* kind, void* sh, const void* c, SIZE_T n) {
+    note_hash(sh, c, n); const bool was = dumpShaders; dumpShaders = true; dump_shader(kind, c, n); dumpShaders = was;
+    if (stageShaders.fetch_add(1) < 40) BVR_LOG("[ac4 fx] HSDSDUMP: %s %08X created (%u bytes) -> captures\shaders", kind, fnv(c, n), unsigned(n));
+}
+HRESULT STDMETHODCALLTYPE createHS(ID3D11Device* d, const void* c, SIZE_T n, ID3D11ClassLinkage* l, ID3D11HullShader** out) {
+    const HRESULT h = createHSO(d, c, n, l, out); if (SUCCEEDED(h) && out && *out && c) note_stage("hs", *out, c, n); return h; }
+HRESULT STDMETHODCALLTYPE createDS(ID3D11Device* d, const void* c, SIZE_T n, ID3D11ClassLinkage* l, ID3D11DomainShader** out) {
+    const HRESULT h = createDSO(d, c, n, l, out); if (SUCCEEDED(h) && out && *out && c) note_stage("ds", *out, c, n); return h; }
+HRESULT STDMETHODCALLTYPE createGS(ID3D11Device* d, const void* c, SIZE_T n, ID3D11ClassLinkage* l, ID3D11GeometryShader** out) {
+    const HRESULT h = createGSO(d, c, n, l, out); if (SUCCEEDED(h) && out && *out && c) note_stage("gs", *out, c, n); return h; }
 HRESULT STDMETHODCALLTYPE createVS(ID3D11Device* d, const void* c, SIZE_T n, ID3D11ClassLinkage* l, ID3D11VertexShader** out) {
     const HRESULT h = createVSO(d, c, n, l, out);
     if (SUCCEEDED(h) && out && *out && c) { note_hash(*out, c, n); dump_shader("vs", c, n); const int k = scan(c, n); if (k >= 0) mark(*out, k); }
@@ -248,7 +264,15 @@ HRESULT STDMETHODCALLTYPE createPS(ID3D11Device* d, const void* c, SIZE_T n, ID3
 }
 // SKIPPS (B8, eagle vision passes): draws whose pixel shader hash is in this list are skipped (`aa fx skip <hex>` / `aa fx skip off`).
 std::atomic<uint32_t> skipPs[8]{}; std::atomic<int> skipPsN{0}; std::atomic<unsigned> skipPsDraws{};
+// NODOF (2026-11-25, JJ: "Depth of field during cutscene cinematics should be disabled"): both the bokeh and the hexagonal (cinematic)
+// depth of field end in the same plain copy of the blurred picture over the scene (ps B365D147, re: disassembly = one sample). It is
+// skipped everywhere EXCEPT on loading screens (JJ wants the hologram's bokeh there). `aa fx nodof on|off`, ini NoDof.
+std::atomic<bool> noDof{true}; std::atomic<unsigned> noDofDraws{};
 bool drop_ps(ID3D11DeviceContext* ctx) {
+    // NODOF v2: the cutscenes use the HEXAGONAL depth of field (census during cutscene play: hex chain + 58CC0E6F, no bokeh chain);
+    // 58CC0E6F (4 inputs) = its composite, also drawn in play (skipped live for a minute with nothing seen wrong). Same switch.
+    if (noDof.load(std::memory_order_relaxed) && cur_ph(ctx) == 0x58CC0E6Fu) { if (noDofDraws.fetch_add(1) == 0) BVR_LOG("[ac4 fx] NODOF: depth of field removed"); return true; }
+    if (noDof.load(std::memory_order_relaxed) && !::bvr::aa::native::loading() && cur_ph(ctx) == 0xB365D147u) { if (noDofDraws.fetch_add(1) == 0) BVR_LOG("[ac4 fx] NODOF: depth of field removed (outside loading screens)"); return true; }
     const int n = skipPsN.load(std::memory_order_relaxed); if (!n) return false;
     const uint32_t h = cur_ph(ctx);
     for (int i = 0; i < n; ++i) if (skipPs[i].load(std::memory_order_relaxed) == h && h) { ++skipPsDraws; return true; }
@@ -419,9 +443,85 @@ void ui_trace(ID3D11DeviceContext* ctx, unsigned n) {
 // `aa fx markers on|off`, `aa fx markers reach <x> <up> <down>`; counters in the status.
 std::atomic<bool> markerEyes{true}; std::atomic<unsigned> mkMatched{}, mkDrawn{}, mkBehind{}, mkNoRtv{}, mkPieces{};
 float mkReachX = .08f, mkUp = .30f, mkDown = .06f;
+// MARKERCARD (2026-11-27, JJ: markers must not rotate with the head, nor turn on their vertical axis unless the game camera turns):
+// the piece keeps the game's own draw, shaders and textures; only g_WorldViewProj (VS cb0 rows 41-44, stage pixels -> stage clip,
+// w = 1) is replaced in a copy of cb0 by rows that take the same stage NDC onto an upright card at the marker's world point facing
+// the game camera's heading, through THIS eye's view x projection (native::marker_card, VR_WORLD_MARKERS_GUIDE §5b shortcut for a
+// full-4x4 HUD shader). `aa fx markercard on|off` (ini MarkerCard, default on); off = the old per-eye viewport move.
+std::atomic<bool> markerCard{true}; std::atomic<unsigned> mkCard{}, mkCardFail{}, mkNoAnchor{};
+ID3D11Buffer* mkCb = nullptr; UINT mkCbSize = 0;
+bool marker_card_draw(ID3D11DeviceContext* ctx, unsigned n, const float* anchor, ID3D11RenderTargetView* eyeRtv, const D3D11_VIEWPORT& o) {
+    float k[3][4]; if (!::bvr::aa::native::marker_card(anchor, anchor[3], anchor[4], k)) { ++mkCardFail; return false; }
+    ID3D11Buffer* b0 = nullptr; ctx->VSGetConstantBuffers(0, 1, &b0); if (!b0) { ++mkCardFail; return false; }
+    D3D11_BUFFER_DESC bd{}; b0->GetDesc(&bd);
+    static std::vector<float> c; c.assign(bd.ByteWidth / 4 + 4, 0.f);
+    const unsigned got = bvr::frame_inspector::cb_shadow(b0, c.data(), bd.ByteWidth);
+    if (got < 720) { b0->Release(); ++mkCardFail; return false; }
+    if (!mkCb || mkCbSize != bd.ByteWidth) {
+        if (mkCb) { mkCb->Release(); mkCb = nullptr; }
+        ID3D11Device* dev = nullptr; ctx->GetDevice(&dev);
+        D3D11_BUFFER_DESC d{}; d.ByteWidth = bd.ByteWidth; d.Usage = D3D11_USAGE_DYNAMIC; d.BindFlags = D3D11_BIND_CONSTANT_BUFFER; d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (!dev || FAILED(dev->CreateBuffer(&d, nullptr, &mkCb))) mkCb = nullptr; if (dev) dev->Release();
+        mkCbSize = mkCb ? bd.ByteWidth : 0; if (!mkCb) { b0->Release(); ++mkCardFail; return false; } }
+    // original rows: m0 = stage clip x, m1 = y, m3 = w (= 1 for the 2D HUD). New clip_j = K0_j m3 + Kx_j m0 + Ky_j m1; z = w / 2.
+    float* m = c.data() + 164; float o4[4][4];
+    for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) o4[j][i] = k[0][j] * m[12 + i] + k[1][j] * m[0 + i] + k[2][j] * m[4 + i];
+    for (int i = 0; i < 4; ++i) o4[2][i] = .5f * o4[3][i];
+    memcpy(m, o4, sizeof o4);
+    D3D11_MAPPED_SUBRESOURCE ms{}; if (FAILED(ctx->Map(mkCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) { b0->Release(); ++mkCardFail; return false; }
+    memcpy(ms.pData, c.data(), bd.ByteWidth); ctx->Unmap(mkCb, 0);
+    ctx->VSSetConstantBuffers(0, 1, &mkCb); ctx->OMSetRenderTargets(1, &eyeRtv, nullptr); ctx->RSSetViewports(1, &o);
+    bool indexed = false; unsigned start = 0; int basev = 0; bvr::frame_inspector::draw_args(&indexed, &start, &basev);
+    if (indexed) ctx->DrawIndexed(n, start, basev); else ctx->Draw(n, start);
+    ctx->VSSetConstantBuffers(0, 1, &b0); b0->Release();
+    return true;
+}
+// GODRAYS (2026-11-27, JJ: the moon's light shafts "broken in stereo ... slides around with head movement"; JJ keeps them). PSPROBE v2
+// 00:21 at the moon: the volume pass (ps 0EB1C05F + hidden HS/DS; one 832-byte cb0 shared by VS/HS/DS/PS) gets the SAME camera in both
+// eye frames: g_mViewProj c0-c3 (w column = one head forward) and g_mViewProjInv c4-c7, g_vEyePosition c40. Per eye frame, at the draws of
+// the shaft chain (3EA1BE6B, 0EB1C05F, 67902B3D, 0892E371), a copy of that cb0 with THIS eye's view x projection, its inverse and the
+// eye position (c40 only if it was within 2 m) is bound to all stages and the draw is issued with it. `aa fx godrays on|off` (ini GodRaysEye).
+std::atomic<bool> godRaysEye{false};   /* 2026-11-27 self-check: ON put the rays at one screen spot in both eyes (shift 0 vs the sky 556 px) - off by default */ std::atomic<unsigned> grDraws{}, grSkipped{};
+ID3D11Buffer* grCb = nullptr; UINT grCbSize = 0;
+bool godrays_draw(ID3D11DeviceContext* ctx, unsigned n) {
+    if (!godRaysEye.load(std::memory_order_relaxed) || ::bvr::aa::native::render_eye() == 0) return false;
+    const uint32_t ph = cur_ph(ctx);
+    if (ph != 0x0EB1C05Fu && ph != 0x3EA1BE6Bu && ph != 0x67902B3Du && ph != 0x0892E371u && ph != 0x0EB1C05Fu) return false;
+    ID3D11Buffer* b0 = nullptr; ctx->PSGetConstantBuffers(0, 1, &b0); if (!b0) return false;
+    D3D11_BUFFER_DESC bd{}; b0->GetDesc(&bd); if (bd.ByteWidth < 656) { b0->Release(); return false; }
+    static std::vector<float> c; c.assign(bd.ByteWidth / 4 + 4, 0.f);
+    if (bvr::frame_inspector::cb_shadow(b0, c.data(), bd.ByteWidth) < 656) { b0->Release(); ++grSkipped; return false; }
+    // fingerprint: c0-c3 a perspective VP whose w column is a unit direction
+    const float wl = std::sqrt(c[3] * c[3] + c[7] * c[7] + c[11] * c[11]); if (std::fabs(wl - 1.f) > .02f) { b0->Release(); ++grSkipped; return false; }
+    float vp[16], inv[16], pos[3]; if (!::bvr::aa::native::eye_view_proj(vp, inv, pos)) { b0->Release(); ++grSkipped; return false; }
+    memcpy(c.data(), vp, 64); memcpy(c.data() + 16, inv, 64);
+    float* ep = c.data() + 160; const float dx = ep[0] - pos[0], dy = ep[1] - pos[1], dz = ep[2] - pos[2];
+    if (dx * dx + dy * dy + dz * dz < 4.f) { ep[0] = pos[0]; ep[1] = pos[1]; ep[2] = pos[2]; }
+    if (!grCb || grCbSize != bd.ByteWidth) {
+        if (grCb) { grCb->Release(); grCb = nullptr; }
+        ID3D11Device* dev = nullptr; ctx->GetDevice(&dev);
+        D3D11_BUFFER_DESC d{}; d.ByteWidth = bd.ByteWidth; d.Usage = D3D11_USAGE_DYNAMIC; d.BindFlags = D3D11_BIND_CONSTANT_BUFFER; d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        if (!dev || FAILED(dev->CreateBuffer(&d, nullptr, &grCb))) grCb = nullptr; if (dev) dev->Release();
+        grCbSize = grCb ? bd.ByteWidth : 0; if (!grCb) { b0->Release(); ++grSkipped; return false; } }
+    D3D11_MAPPED_SUBRESOURCE ms{}; if (FAILED(ctx->Map(grCb, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) { b0->Release(); ++grSkipped; return false; }
+    memcpy(ms.pData, c.data(), bd.ByteWidth); ctx->Unmap(grCb, 0);
+    ID3D11Buffer* old[4]{}; ctx->VSGetConstantBuffers(0, 1, &old[0]); ctx->HSGetConstantBuffers(0, 1, &old[1]); ctx->DSGetConstantBuffers(0, 1, &old[2]); ctx->GSGetConstantBuffers(0, 1, &old[3]);
+    auto swap = [&](ID3D11Buffer* o, auto set) { if (o == b0) set(&grCb); };
+    swap(old[0], [&](ID3D11Buffer** p) { ctx->VSSetConstantBuffers(0, 1, p); }); swap(old[1], [&](ID3D11Buffer** p) { ctx->HSSetConstantBuffers(0, 1, p); });
+    swap(old[2], [&](ID3D11Buffer** p) { ctx->DSSetConstantBuffers(0, 1, p); }); swap(old[3], [&](ID3D11Buffer** p) { ctx->GSSetConstantBuffers(0, 1, p); });
+    ctx->PSSetConstantBuffers(0, 1, &grCb);
+    bool indexed = false; unsigned start = 0; int basev = 0; bvr::frame_inspector::draw_args(&indexed, &start, &basev);
+    if (indexed) ctx->DrawIndexed(n, start, basev); else ctx->Draw(n, start);
+    ctx->PSSetConstantBuffers(0, 1, &b0);
+    if (old[0] == b0) ctx->VSSetConstantBuffers(0, 1, &b0); if (old[1] == b0) ctx->HSSetConstantBuffers(0, 1, &b0);
+    if (old[2] == b0) ctx->DSSetConstantBuffers(0, 1, &b0); if (old[3] == b0) ctx->GSSetConstantBuffers(0, 1, &b0);
+    for (auto* o : old) if (o) o->Release(); b0->Release();
+    if (grDraws.fetch_add(1) < 2) BVR_LOG("[ac4 godrays] ps %08X eye %d: drawn with this eye's camera", ph, ::bvr::aa::native::render_eye());
+    return true;
+}
 bool marker_draw(ID3D11DeviceContext* ctx, unsigned n) {
     if (!markerEyes.load(std::memory_order_relaxed) || !bvr::ac4::hud::ui_bound() || ::bvr::aa::native::render_eye() == 0 || ::bvr::aa::native::menu_now()) return false;
-    float an[16][5]; const int na = ::bvr::aa::native::marker_anchors(an, 16); if (na <= 0) return false;
+    float an[64][5]; const int na = ::bvr::aa::native::marker_anchors(an, 64);   /* 2026-11-25: was 16 - crowds lost markers to the flat HUD */ if (na <= 0) { ++mkNoAnchor; return false; }   /* MKSTALE: UI pieces while no fresh anchor */
     float c0[184]{}; ID3D11Buffer* b0 = nullptr; ctx->VSGetConstantBuffers(0, 1, &b0); const unsigned got = b0 ? bvr::frame_inspector::cb_shadow(b0, c0, sizeof c0) : 0; if (b0) b0->Release();
     if (got < 720) return false;
     float v[4][3]{}; if (ui_vertices(ctx, v) != 4) return false;
@@ -444,6 +544,7 @@ bool marker_draw(ID3D11DeviceContext* ctx, unsigned n) {
     ID3D11RenderTargetView* rt = nullptr; ID3D11DepthStencilView* ds = nullptr; ctx->OMGetRenderTargets(1, &rt, &ds);
     D3D11_VIEWPORT o{}; UINT nv = 1; ctx->RSGetViewports(&nv, &o);
     const float W = o.Width, H = o.Height, ax = an[best][3], ay = an[best][4];
+    if (markerCard.load(std::memory_order_relaxed) && marker_card_draw(ctx, n, an[best], eyeRtv, o)) { ctx->OMSetRenderTargets(1, &rt, ds); if (rt) rt->Release(); if (ds) ds->Release(); ++mkDrawn; ++mkCard; return true; }
     D3D11_VIEWPORT q = o; q.Width = sx * W; q.Height = sy * H;
     q.TopLeftX = o.TopLeftX + (b[0] - ax * sx + 1 - sx) * .5f * W; q.TopLeftY = o.TopLeftY + (1 - sy - b[1] + ay * sy) * .5f * H;
     ctx->OMSetRenderTargets(1, &eyeRtv, nullptr); ctx->RSSetViewports(1, &q);
@@ -481,7 +582,57 @@ bool drop(ID3D11DeviceContext* ctx) {
 // draws with that vertex shader, the VS constant buffer 0 exactly as the GPU got it (cb shadow, after our patch): size, pixel shader,
 // eye, c16 (eye position), c23-c25 (eye axes), c41-c44 (world-view-projection).
 std::atomic<uint32_t> cbProbeVs{0}; std::atomic<int> cbProbeLeft{0};
+// PSPROBE (2026-11-26, REVPROJ found nothing): `aa fx psprobe <ps hex> [draws]` logs the PIXEL shader's cb0 rows c16-c24 (g_VPosToUV,
+// g_ReverseProjectionParams(2), g_ViewToWorld) as the GPU got them, with the eye and the cb size / usage.
+std::atomic<uint32_t> psProbePs{0}; std::atomic<int> psProbeLeft{0}; std::atomic<int> psProbeR0{-1}, psProbeR1{-1};
+// PSPROBE v2 (2026-11-27, moon god rays: the volume's geometry comes from hidden GS/HS/DS stages): `aa fx psprobe <ps> <n> <r0> <r1>`
+// logs rows r0..r1 of cb0 of EVERY bound stage (VS, HS, DS, GS, PS) at that pixel shader's draws.
+void stage_rows(const char* tag, ID3D11Buffer* b, int r0, int r1) {
+    if (!b) { BVR_LOG("[ac4 psprobe]   %s cb0 none", tag); return; }
+    D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd); static float f[4096]; const unsigned n = bvr::frame_inspector::cb_shadow(b, f, sizeof f);
+    char line[1400]; int k = sprintf_s(line, "[ac4 psprobe]   %s cb0 %u B shadow %u:", tag, bd.ByteWidth, n);
+    for (int c = r0; c <= r1 && k > 0 && k < 1300; ++c) k += unsigned(c * 16 + 16) <= n ? sprintf_s(line + k, sizeof line - k, " c%d %.4f %.4f %.4f %.4f", c, f[c * 4], f[c * 4 + 1], f[c * 4 + 2], f[c * 4 + 3]) : 0;
+    BVR_LOG("%s", line);
+}
+// PSPROBE v3: the GPU's own copy of a constant buffer (staging read-back) - proves the shadow copy is current.
+void gpu_rows(ID3D11DeviceContext* ctx, ID3D11Buffer* b, int r0, int r1, const char* tag) {
+    if (!b) return; D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd); ID3D11Device* dev = nullptr; ctx->GetDevice(&dev); if (!dev) return;
+    D3D11_BUFFER_DESC sd{}; sd.ByteWidth = bd.ByteWidth; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ID3D11Buffer* st = nullptr; if (FAILED(dev->CreateBuffer(&sd, nullptr, &st)) || !st) { dev->Release(); return; } dev->Release();
+    { bvr::frame_inspector::ScopedSuppress sup; ctx->CopyResource(st, b); }
+    D3D11_MAPPED_SUBRESOURCE m{}; if (SUCCEEDED(ctx->Map(st, 0, D3D11_MAP_READ, 0, &m))) { const float* f = static_cast<const float*>(m.pData);
+        char line[1400]; int k = sprintf_s(line, "[ac4 psprobe]   %s GPU copy:", tag);
+        for (int c = r0; c <= r1 && unsigned(c * 16 + 16) <= bd.ByteWidth && k > 0 && k < 1300; ++c) k += sprintf_s(line + k, sizeof line - k, " c%d %.4f %.4f %.4f %.4f", c, f[c * 4], f[c * 4 + 1], f[c * 4 + 2], f[c * 4 + 3]);
+        ctx->Unmap(st, 0); BVR_LOG("%s", line); }
+    st->Release();
+}
+void ps_probe(ID3D11DeviceContext* ctx) {
+    if (psProbeLeft.load(std::memory_order_relaxed) <= 0) return;
+    bvr::frame_inspector::set_cb_shadow(true);   /* self-arming: the shadow must be on BEFORE the frame's uploads; values from the next frame on are valid */
+    const uint32_t ph = cur_ph(ctx); if (ph != psProbePs.load()) return;
+    if (psProbeR0.load() >= 0) {
+        const int r0 = psProbeR0.load(), r1 = std::max(r0, psProbeR1.load());
+        ID3D11Buffer* b[5]{}; ctx->VSGetConstantBuffers(0, 1, &b[0]); ctx->HSGetConstantBuffers(0, 1, &b[1]); ctx->DSGetConstantBuffers(0, 1, &b[2]); ctx->GSGetConstantBuffers(0, 1, &b[3]); ctx->PSGetConstantBuffers(0, 1, &b[4]);
+        ID3D11GeometryShader* gs = nullptr; ctx->GSGetShader(&gs, nullptr, nullptr); ID3D11DomainShader* dsh = nullptr; ctx->DSGetShader(&dsh, nullptr, nullptr);
+        BVR_LOG("[ac4 psprobe] ps %08X vs %08X eye %d | gs %p (%08X) ds %p (%08X) | camera now (eye frame): see [ac4 eyepos]", ph, cur_vh(ctx), ::bvr::aa::native::render_eye(), (void*)gs, hash_of(gs), (void*)dsh, hash_of(dsh));
+        if (gs) gs->Release(); if (dsh) dsh->Release();
+        const char* tags[5] = {"VS", "HS", "DS", "GS", "PS"};
+        gpu_rows(ctx, b[4], r0, r1, "PS cb0");
+        for (int i = 0; i < 5; ++i) { stage_rows(tags[i], b[i], r0, r1); if (b[i]) b[i]->Release(); }
+        { ID3D11Buffer* d4[4]{}; ctx->DSGetConstantBuffers(0, 4, d4); const char* dt[4] = {"DS cb0", "DS cb1", "DS cb2", "DS cb3"};   // HSDSDUMP: every DS slot
+          for (int i = 1; i < 4; ++i) if (d4[i]) stage_rows(dt[i], d4[i], 0, 15); for (auto* x : d4) if (x) x->Release(); }
+        float pos[3]{}, eye[9]{}, game[9]{}; if (::bvr::aa::native::camera_axes(eye, game, pos)) BVR_LOG("[ac4 psprobe]   eye pos %.3f %.3f %.3f | eye fwd %.4f %.4f %.4f | game fwd %.4f %.4f %.4f", pos[0], pos[1], pos[2], eye[3], eye[4], eye[5], game[3], game[4], game[5]);
+        --psProbeLeft; return;
+    }
+    ID3D11Buffer* b = nullptr; ctx->PSGetConstantBuffers(0, 1, &b); if (!b) { BVR_LOG("[ac4 psprobe] ps %08X: no cb0", ph); --psProbeLeft; return; }
+    D3D11_BUFFER_DESC bd{}; b->GetDesc(&bd); ID3D11Buffer* vb = nullptr; ctx->VSGetConstantBuffers(0, 1, &vb);
+    static float f[1024]; const unsigned n = bvr::frame_inspector::cb_shadow(b, f, sizeof f); b->Release(); const bool same = vb == b; if (vb) vb->Release();
+    char line[900]; int k = sprintf_s(line, "[ac4 psprobe] ps %08X vs %08X eye %d | cb0 %u bytes usage %d shadow %u%s |", ph, cur_vh(ctx), ::bvr::aa::native::render_eye(), bd.ByteWidth, int(bd.Usage), n, same ? " (= VS cb0)" : "");
+    for (int c = 16; c <= 24 && k > 0 && k < 800; ++c) k += (unsigned(c * 16 + 16) <= n) ? sprintf_s(line + k, sizeof line - k, " c%d %.4f %.4f %.4f %.4f", c, f[c * 4], f[c * 4 + 1], f[c * 4 + 2], f[c * 4 + 3]) : sprintf_s(line + k, sizeof line - k, " c%d -", c);
+    BVR_LOG("%s", line); --psProbeLeft;
+}
 void cb_probe(ID3D11DeviceContext* ctx) {
+    ps_probe(ctx);
     if (cbProbeLeft.load(std::memory_order_relaxed) <= 0) return;
     const uint32_t h = cur_vh(ctx);
     if (h != cbProbeVs.load()) return;
@@ -713,9 +864,49 @@ bool cursor_skip(ID3D11DeviceContext* ctx, unsigned n) {
     if (vh != 0x2FF7CEC1u) return false;
     if (noCursorSkips.fetch_add(1) == 0) BVR_LOG("[ac4 fx] NOCURSOR: menu cursor hidden"); return true;
 }
-bool draw_skip_inner(ID3D11DeviceContext* ctx, unsigned n) { ::bvr::acb::perf::d3d_call(); menu_draw(ctx); count_menu_text(ctx); if (census.load(std::memory_order_relaxed)) census_draw(ctx, n); if (drop(ctx)) return true; eagle_fix(ctx, n); draw_cache_dirty(); twin_bind(ctx); cb_probe(ctx); trace_draw(ctx, n); ui_trace(ctx, n); if (map_fog(ctx, n)) return true; if (map_edges(ctx, n)) return true; if (cursor_skip(ctx, n)) return true; if (menu_loose(ctx, n)) return true; if (menu_clip(ctx, n)) return true; if (matcap_draw(ctx, n)) return true; if (marker_draw(ctx, n)) return true; bvr::ac4::hud::pre_draw(ctx); return false; }
+// LIGHTFIX (2026-11-26, JJ: lantern light on NPCs "different in each eye", steady, resolves up close; LANTERN2 captures: identical
+// with one camera + one lens, still left/right with one position + each eye's own lens = the LENS). The game's 52 shadow-mask shaders
+// (30 local-light tShadowMap, 20 sun tShadowMapArray, 2 others; Global_Constants cb0, re/shaders_asm) rebuild each pixel's view
+// position as |z| * ndc * InvProjection + row 3 - no term for an off-centre lens - but first apply NVIDIA 3D Vision's fix-up:
+// clip.x += sep * (w - conv), sep / conv = tStereoFixUp (t10) texel (0.0625, 0.5) .zw. That IS an off-axis shift: on exact-lens eye
+// frames, bind our own 8x1 fix-up texture holding (0, 0, s * P20, 0) so the engine corrects its own shadow lookups (horizontal; the
+// vertical P21 is the same in both eyes). `aa fx lightfix 0|1|2` = off | +P20 | -P20 (ini LightFix).
+constexpr uint32_t kFixupPs[] = {0x004769F8u, 0x0391995Eu, 0x09A2ACABu, 0x13729765u, 0x1A3628CBu, 0x1AFAE1A7u, 0x1E7D876Bu, 0x22926715u, 0x234F5951u,
+    0x2A80AF93u, 0x32B0B192u, 0x3D44054Au, 0x417BE4F0u, 0x431E0AB2u, 0x45EF1CA4u, 0x559EF6ADu, 0x567C8F99u, 0x5D068A52u, 0x65B3B36Eu, 0x663336BCu,
+    0x681B8A1Eu, 0x69517EDDu, 0x6B016E1Du, 0x6EE4CED9u, 0x6FDCC07Bu, 0x755B365Cu, 0x76547E91u, 0x783DF36Du, 0x7E3F5133u, 0x827C6D78u, 0x84E35CAAu,
+    0x86A85CEEu, 0x8C4CD217u, 0x8DAEFC9Eu, 0x8ECACF9Cu, 0xAACA9970u, 0xB5D324D2u, 0xBB2E688Du, 0xBD88CB66u, 0xBD8976FFu, 0xC27A5B15u, 0xC8A9954Fu,
+    0xCB140721u, 0xD79D56FFu, 0xDDFE3C9Cu, 0xEA7EB2F8u, 0xEC0D0A2Eu, 0xEEF105CEu, 0xF18F67F4u, 0xF47B6110u, 0xF852E3FAu, 0xF8E5F4C0u};
+std::atomic<int> lightFix{0};   /* default off until the sign is judged in the headset */ std::atomic<unsigned> lfBinds{}, lfForeign{}, lfDraws{};
+ID3D11Texture2D* lfTex = nullptr; ID3D11ShaderResourceView* lfSrv = nullptr; float lfLast = 1e9f; bool lfFailed = false; ID3D11Resource* lfGame = nullptr;
+void light_fixup(ID3D11DeviceContext* ctx) {
+    const int m = lightFix.load(std::memory_order_relaxed); if (!m || lfFailed) return;
+    float sh[2]; if (!::bvr::aa::native::lens_shift(sh)) return;
+    const uint32_t ph = cur_ph(ctx); if (!ph || !std::binary_search(std::begin(kFixupPs), std::end(kFixupPs), ph)) return;
+    ++lfDraws;
+    ID3D11ShaderResourceView* cur = nullptr; ctx->PSGetShaderResources(10, 1, &cur);
+    if (cur) {   // leave anything that is not a tiny one-row fix-up texture alone (log it)
+        ID3D11Resource* r = nullptr; cur->GetResource(&r); bool ok = r == lfTex;
+        if (!ok && r) { D3D11_RESOURCE_DIMENSION dim{}; r->GetType(&dim);
+            if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC d{}; static_cast<ID3D11Texture2D*>(r)->GetDesc(&d); ok = d.Height == 1 && d.Width <= 64;
+                if (ok && r != lfGame) { lfGame = r; BVR_LOG("[ac4 lightfix] game fix-up texture %ux%u format %u at t10", d.Width, d.Height, unsigned(d.Format)); } } }
+        if (r) r->Release(); cur->Release();
+        if (!ok) { if (lfForeign.fetch_add(1) < 3) BVR_LOG("[ac4 lightfix] ps %08X: t10 holds something else - left", ph); return; }
+    }
+    if (!lfTex) {
+        ID3D11Device* dev = nullptr; ctx->GetDevice(&dev); if (!dev) { lfFailed = true; return; }
+        D3D11_TEXTURE2D_DESC d{}; d.Width = 8; d.Height = 1; d.MipLevels = 1; d.ArraySize = 1; d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT; d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(dev->CreateTexture2D(&d, nullptr, &lfTex)) || FAILED(dev->CreateShaderResourceView(lfTex, nullptr, &lfSrv))) { lfFailed = true; BVR_LOG("[ac4 lightfix] could not create the fix-up texture - off"); }
+        dev->Release(); if (lfFailed) return;
+    }
+    const float sep = (m == 2 ? -1.f : 1.f) * sh[0];
+    if (sep != lfLast) { float t[8][4]; for (auto& p : t) { p[0] = 0; p[1] = 0; p[2] = sep; p[3] = 0; } ctx->UpdateSubresource(lfTex, 0, nullptr, t, sizeof t, sizeof t); lfLast = sep; }
+    ctx->PSSetShaderResources(10, 1, &lfSrv);
+    if (lfBinds.fetch_add(1) < 4) BVR_LOG("[ac4 lightfix] eye %d ps %08X: fix-up separation %.4f (mode %d)", ::bvr::aa::native::render_eye(), ph, sep, m);
+}
+bool draw_skip_inner(ID3D11DeviceContext* ctx, unsigned n) { ::bvr::acb::perf::d3d_call(); menu_draw(ctx); count_menu_text(ctx); if (census.load(std::memory_order_relaxed)) census_draw(ctx, n); if (drop(ctx)) return true; eagle_fix(ctx, n); draw_cache_dirty(); twin_bind(ctx); light_fixup(ctx); cb_probe(ctx); trace_draw(ctx, n); ui_trace(ctx, n); if (map_fog(ctx, n)) return true; if (map_edges(ctx, n)) return true; if (cursor_skip(ctx, n)) return true; if (menu_loose(ctx, n)) return true; if (menu_clip(ctx, n)) return true; if (matcap_draw(ctx, n)) return true; if (marker_draw(ctx, n)) return true; if (godrays_draw(ctx, n)) return true; bvr::ac4::hud::pre_draw(ctx); return false; }
 bool draw_skip(ID3D11DeviceContext* ctx, unsigned n) { draw_cache_begin(); const bool r = draw_skip_inner(ctx, n); draw_cache_end(); return r; }
-bool draw_indexed_skip_inner(ID3D11DeviceContext* ctx, unsigned n) { ::bvr::acb::perf::d3d_call(); menu_draw(ctx); count_menu_text(ctx); if (census.load(std::memory_order_relaxed)) census_draw(ctx, n); if (drop(ctx)) return true; eagle_fix(ctx, n); draw_cache_dirty(); twin_bind(ctx); cb_probe(ctx); trace_draw(ctx, n); ui_trace(ctx, n); if (map_fog(ctx, n)) return true; if (map_edges(ctx, n)) return true; if (cursor_skip(ctx, n)) return true; if (menu_loose(ctx, n)) return true; if (menu_clip(ctx, n)) return true; if (matcap_draw(ctx, n)) return true; if (marker_draw(ctx, n)) return true; bvr::ac4::hud::pre_draw(ctx); return false; }
+bool draw_indexed_skip_inner(ID3D11DeviceContext* ctx, unsigned n) { ::bvr::acb::perf::d3d_call(); menu_draw(ctx); count_menu_text(ctx); if (census.load(std::memory_order_relaxed)) census_draw(ctx, n); if (drop(ctx)) return true; eagle_fix(ctx, n); draw_cache_dirty(); twin_bind(ctx); light_fixup(ctx); cb_probe(ctx); trace_draw(ctx, n); ui_trace(ctx, n); if (map_fog(ctx, n)) return true; if (map_edges(ctx, n)) return true; if (cursor_skip(ctx, n)) return true; if (menu_loose(ctx, n)) return true; if (menu_clip(ctx, n)) return true; if (matcap_draw(ctx, n)) return true; if (marker_draw(ctx, n)) return true; if (godrays_draw(ctx, n)) return true; bvr::ac4::hud::pre_draw(ctx); return false; }
 bool draw_indexed_skip(ID3D11DeviceContext* ctx, unsigned n) { draw_cache_begin(); const bool r = draw_indexed_skip_inner(ctx, n); draw_cache_end(); return r; }
 } // namespace
 
@@ -724,7 +915,7 @@ unsigned take_menu_panel_draws() { return menuPanelDraws.exchange(0, std::memory
 bool install() {
     swprintf_s(settings, L"%s\\ac4vr.ini", log::data_dir());
     for (int k = 0; k < kKinds; ++k) removeKind[k] = GetPrivateProfileIntW(L"AC4VR", kKey[k], 1, settings) != 0;
-    markerEyes = GetPrivateProfileIntW(L"AC4VR", L"MarkerEyes", 1, settings) != 0; menuParticlesOff = GetPrivateProfileIntW(L"AC4VR", L"MenuParticlesOff", 1, settings) != 0; loadParticlesOff = GetPrivateProfileIntW(L"AC4VR", L"LoadParticlesOff", 1, settings) != 0; noCursor = GetPrivateProfileIntW(L"AC4VR", L"NoCursor", 1, settings) != 0; bvr::frame_inspector::map_ptr_want(true);   /* MAPSCOPE: armed only inside the UI step */
+    markerEyes = GetPrivateProfileIntW(L"AC4VR", L"MarkerEyes", 1, settings) != 0; menuParticlesOff = GetPrivateProfileIntW(L"AC4VR", L"MenuParticlesOff", 1, settings) != 0; loadParticlesOff = GetPrivateProfileIntW(L"AC4VR", L"LoadParticlesOff", 1, settings) != 0; noCursor = GetPrivateProfileIntW(L"AC4VR", L"NoCursor", 1, settings) != 0; markerCard = GetPrivateProfileIntW(L"AC4VR", L"MarkerCard", 1, settings) != 0; godRaysEye = GetPrivateProfileIntW(L"AC4VR", L"GodRaysEye", 0, settings) != 0; lightFix = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"LightFix", 0, settings)), 0, 2); noDof = GetPrivateProfileIntW(L"AC4VR", L"NoDof", 1, settings) != 0; bvr::frame_inspector::map_ptr_want(true);   /* MAPSCOPE: armed only inside the UI step */
     zoomOff = GetPrivateProfileIntW(L"AC4VR", L"EagleZoomOff", 1, settings) != 0; warpOff = GetPrivateProfileIntW(L"AC4VR", L"EagleWarpOff", 1, settings) != 0;
     dumpShaders = GetPrivateProfileIntW(L"AC4VR", L"DumpShaders", 0, settings) != 0;
     {   // NOBOKEH (2026-11-24, JJ: loading hologram "dirt on the lens" = bokeh depth-of-field circles; LOADREC): passes hidden from the
@@ -741,7 +932,11 @@ bool install() {
     void** v = *reinterpret_cast<void***>(dev);
     const bool ok = MH_CreateHook(v[12], reinterpret_cast<void*>(&createVS), reinterpret_cast<void**>(&createVSO)) == MH_OK &&
                     MH_CreateHook(v[15], reinterpret_cast<void*>(&createPS), reinterpret_cast<void**>(&createPSO)) == MH_OK;
-    if (ok) { MH_QueueEnableHook(v[12]); MH_QueueEnableHook(v[15]); MH_ApplyQueued(); }
+    const bool okStages = MH_CreateHook(v[13], reinterpret_cast<void*>(&createGS), reinterpret_cast<void**>(&createGSO)) == MH_OK &&
+                          MH_CreateHook(v[16], reinterpret_cast<void*>(&createHS), reinterpret_cast<void**>(&createHSO)) == MH_OK &&
+                          MH_CreateHook(v[17], reinterpret_cast<void*>(&createDS), reinterpret_cast<void**>(&createDSO)) == MH_OK;
+    if (ok) { MH_QueueEnableHook(v[12]); MH_QueueEnableHook(v[15]); if (okStages) { MH_QueueEnableHook(v[13]); MH_QueueEnableHook(v[16]); MH_QueueEnableHook(v[17]); } MH_ApplyQueued(); }
+    BVR_LOG("[ac4 fx] HSDSDUMP: hull / domain / geometry shader hooks %s", okStages ? "on" : "FAILED");
     dev->Release();
     bvr::frame_inspector::set_draw_skip(&draw_skip);
     bvr::frame_inspector::set_draw_indexed_hook(&draw_indexed_skip);
@@ -767,9 +962,12 @@ bool command(const char* a) {
         BVR_LOG("[ac4 fx] LOADPARTICLES %s (skipped %u)", loadParticlesOff.load() ? "hidden in loads" : "as the game", menuParticlesSkipped.load()); return true; }
     if (!_stricmp(a, "menuparticles on") || !_stricmp(a, "menuparticles off")) { menuParticlesOff = !_stricmp(a, "menuparticles on"); WritePrivateProfileStringW(L"AC4VR", L"MenuParticlesOff", menuParticlesOff ? L"1" : L"0", settings);
         BVR_LOG("[ac4 fx] MENUPARTICLES %s (skipped %u)", menuParticlesOff.load() ? "hidden in menus" : "as the game", menuParticlesSkipped.load()); return true; }
+    if (!_stricmp(a, "nodof on") || !_stricmp(a, "nodof off")) { noDof = !_stricmp(a, "nodof on"); WritePrivateProfileStringW(L"AC4VR", L"NoDof", noDof ? L"1" : L"0", settings); BVR_LOG("[ac4 fx] NODOF %s (removed %u)", noDof.load() ? "on" : "off", noDofDraws.load()); return true; }
     if (!_stricmp(a, "drawcache on") || !_stricmp(a, "drawcache off")) { drawCache = !_stricmp(a, "drawcache on"); BVR_LOG("[ac4 fx] DRAWCACHE %s", drawCache.load() ? "on: shaders fetched once per draw" : "off: per helper (old)"); return true; }
     if (!_stricmp(a, "mapscope on") || !_stricmp(a, "mapscope off")) { bvr::frame_inspector::set_map_ptr_scoped(!_stricmp(a, "mapscope on")); BVR_LOG("[ac4 fx] MAPSCOPE %s", !_stricmp(a, "mapscope on") ? "on: mapped pointers tracked only in the UI step" : "off: tracked always (old)"); return true; }
     if (!_stricmp(a, "lensdirtall on") || !_stricmp(a, "lensdirtall off")) { lensDirtAll = !_stricmp(a, "lensdirtall on"); BVR_LOG("[ac4 fx] lens dirt removed %s", lensDirtAll.load() ? "everywhere" : "on loading screens only"); return true; }
+    if (!_strnicmp(a, "lightfix", 8)) { if (a[8] == ' ') { lightFix = std::clamp(atoi(a + 9), 0, 2); wchar_t w[4]; swprintf_s(w, L"%d", lightFix.load()); WritePrivateProfileStringW(L"AC4VR", L"LightFix", w, settings); }
+        BVR_LOG("[ac4 lightfix] mode %d (%s) | lighting draws seen %u, fix-up binds %u, t10 foreign %u", lightFix.load(), lightFix.load() == 0 ? "off" : lightFix.load() == 1 ? "+P20" : "-P20", lfDraws.load(), lfBinds.load(), lfForeign.load()); return true; }
     if (!_stricmp(a, "nocursor on") || !_stricmp(a, "nocursor off")) { noCursor = !_stricmp(a, "nocursor on"); WritePrivateProfileStringW(L"AC4VR", L"NoCursor", noCursor ? L"1" : L"0", settings); BVR_LOG("[ac4 fx] NOCURSOR %s (hidden %u)", noCursor.load() ? "on" : "off", noCursorSkips.load()); return true; }
     if (!_strnicmp(a, "loosebox ", 9)) { float w = 0, h = 0; if (sscanf_s(a + 9, "%f %f", &w, &h) == 2) { looseW = w; looseH = h; } BVR_LOG("[ac4 fx] MENULOOSE box w <= %.2f h <= %.2f", looseW.load(), looseH.load()); return true; }
     if (!_strnicmp(a, "loosetrace ", 11)) { looseTrace = atoi(a + 11); BVR_LOG("[ac4 fx] MENULOOSE trace next %d candidates", looseTrace.load()); return true; }
@@ -780,6 +978,11 @@ bool command(const char* a) {
     if (!_stricmp(a, "markers on") || !_stricmp(a, "markers off")) { markerEyes = !_stricmp(a, "markers on"); WritePrivateProfileStringW(L"AC4VR", L"MarkerEyes", markerEyes ? L"1" : L"0", settings);
         BVR_LOG("[ac4 markers] %s", markerEyes.load() ? "world markers drawn into each eye at their objects" : "world markers on the HUD panel (as the game)"); return true; }
     if (!_strnicmp(a, "markers reach ", 14)) { sscanf_s(a + 14, "%f %f %f", &mkReachX, &mkUp, &mkDown); BVR_LOG("[ac4 markers] reach x %.3f up %.3f down %.3f", mkReachX, mkUp, mkDown); return true; }
+    if (!_stricmp(a, "godrays on") || !_stricmp(a, "godrays off")) { godRaysEye = !_stricmp(a, "godrays on"); WritePrivateProfileStringW(L"AC4VR", L"GodRaysEye", godRaysEye ? L"1" : L"0", settings);
+        BVR_LOG("[ac4 godrays] %s (drawn %u, skipped %u)", godRaysEye.load() ? "on: light shafts from each eye's own camera" : "off: as the game (one camera)", grDraws.load(), grSkipped.load()); return true; }
+    if (!_stricmp(a, "markercard on") || !_stricmp(a, "markercard off")) { markerCard = !_stricmp(a, "markercard on"); WritePrivateProfileStringW(L"AC4VR", L"MarkerCard", markerCard ? L"1" : L"0", settings);
+        BVR_LOG("[ac4 markers] MARKERCARD %s (card draws %u, fallbacks %u, UI pieces with no fresh anchor %u)", markerCard.load() ? "on: upright card facing the game camera's heading" : "off: per-eye viewport move", mkCard.load(), mkCardFail.load(), mkNoAnchor.load()); return true; }
+    if (!_strnicmp(a, "psprobe ", 8)) { bvr::frame_inspector::set_cb_shadow(true); unsigned v = 0; int k = 6; int r0 = -1, r1 = -1; sscanf_s(a + 8, "%x %d %d %d", &v, &k, &r0, &r1); psProbePs = v; psProbeLeft = k; psProbeR0 = r0; psProbeR1 = r1; BVR_LOG("[ac4 psprobe] next %d draws of ps %08X (rows %d-%d)", k, v, r0, r1); return true; }
     if (!_strnicmp(a, "cbprobe ", 8)) { bvr::frame_inspector::set_cb_shadow(true); unsigned v = 0; int k = 6; sscanf_s(a + 8, "%x %d", &v, &k); cbProbeVs = v; cbProbeLeft = k;
         BVR_LOG("[ac4 cbprobe] next %d draws with vs %08X (cb shadow armed)", k, v); return true; }
     if (!_stricmp(a, "matcap on") || !_stricmp(a, "matcap off")) { matcapGame = !_stricmp(a, "matcap on");

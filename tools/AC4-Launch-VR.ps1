@@ -12,7 +12,8 @@ $settings = Join-Path $env:LOCALAPPDATA 'AC4VR\ac4vr.ini'
 foreach ($f in 'version.dll', 'ac4vr.dll') { if (!(Test-Path -LiteralPath (Join-Path $game $f))) { throw "A mod file is missing from the game folder ($f). Install the mod again." } }
 foreach ($f in 'aa_xr_config32.exe') { if (!(Test-Path -LiteralPath (Join-Path $mod $f))) { throw "A mod file is missing from the ac4vr folder ($f). Install the mod again." } }
 $exe = Join-Path $game 'AC4BFSP.exe'
-$known = @('732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD')   # Steam build the mod was made for (2026-11-21)
+$known = @('BC11AD7924E1ECA7363EE86AA3332C05386D0A05896C0B7370131DAEE9AB5150',   # Steam build 11650134 as Steam installs it
+           '732AAE5679D068EE58736C35D2627473EB6ED34B28A1AE3B11076D7AD3212ACD')   # JJ's 2023 frame-cap-patched copy (2026-11-26)
 if ((Get-FileHash -LiteralPath $exe).Hash -notin $known) { Write-Warning 'This copy of the game differs from the one the mod was made for (Steam). The mod checks the game code itself and stays flat if it does not match.' }
 $games = @(Get-Process -ErrorAction SilentlyContinue | Where-Object ProcessName -Match '^(AC4BFSP|AC4BFMP|ACBSP|ACBMP|ACUnity|ACOrigins|ShippingPC-BmGame|BatmanOrigins|BatmanAC|BatmanAK|sekiro|DarkSoulsIII|armoredcore6|starwarsbattlefrontii|farcry3|fc3_d3d11)$')
 if ($games.Count) { throw "Close the running game first: $($games.ProcessName -join ', ')" }
