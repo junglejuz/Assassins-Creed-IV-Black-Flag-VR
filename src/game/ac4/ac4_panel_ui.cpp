@@ -62,11 +62,9 @@ void section_picture(PanelApi& a) {
         if (th::slider_row("##pct", "Resolution", d, &pct, 40, 120, "%d %%")) { a.set_no_dlss_percent(pct); a.store_picture(0, pct); }
     }
     th::group("HOW THE 3D IS MADE");
-    // PANELFIT: AFW's source is part of the same choice (no extra row appears under it)
-    int eyes = a.afw() ? std::clamp(a.afw_mode(), 1, 3) : 0;
-    static const char* en[]{"Both eyes drawn", "AFW", "AFW", "AFW"}; static const char* es[]{"best picture", "from this frame", "from last frame", "from both"};
-    if (th::choice_row("##eyes", "Eye pictures", eyes ? "AFW: one eye is rebuilt from the other, about twice the frames; near edges can smear." : "The game draws both eyes for every moment.", en, es, 4, &eyes)) {
-        a.set_afw(eyes > 0); if (eyes > 0) a.set_afw_mode(eyes); }
+    // PANELFIT v2 (JJ 2026-12-05: "AFW is showing up 3 times"): two choices; AFW's source moved to TESTS (no extra row here)
+    int eyes = a.afw() ? 1 : 0; static const char* en[]{"Both eyes drawn", "AFW"}; static const char* es[]{"best picture", "about twice the frames"};
+    if (th::choice_row("##eyes", "Eye pictures", eyes ? "AFW: one eye is rebuilt from the other; near edges can smear." : "The game draws both eyes for every moment.", en, es, 2, &eyes)) a.set_afw(eyes == 1);
     int lens = a.lens_mode() == 2 ? 0 : 1; static const char* ln[]{"Angled eyes", "Shifted lens"}; static const char* ls[]{"draws a little extra", "about 15 % fewer pixels"};
     if (th::choice_row("##lens", "Eye lens", "Shifted is faster. Menus always use angled eyes.", ln, ls, 2, &lens)) a.set_lens_mode(lens == 0 ? 2 : 1);
 }
@@ -157,6 +155,8 @@ void section_tests(PanelApi& a) {
     th::begin_card(th::card_w(), th::card_h(), "TESTS", "Tests", "Only when Claude asks.");
     focus_next();
     th::info_row("Rendering", a.rendering_status());
+    if (a.afw()) { int m = a.afw_mode() == 2 ? 0 : 1; static const char* wn[]{"Last frame", "Both"};   // PANELFIT v2: from PICTURE; "This frame" dropped (JJ: breaks the edges)
+        if (th::choice_row("##afwm", "AFW rebuilds from", "Which picture AFW uses to make the other eye.", wn, nullptr, 2, &m)) a.set_afw_mode(m + 2); }
     ImGui::Dummy(ImVec2(0, 8));
     ImGui::PushFont(th::F(), th::kDesc);
     a.draw_tests();

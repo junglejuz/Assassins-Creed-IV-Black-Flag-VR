@@ -27,6 +27,7 @@ Fixed:
 - No black HUD blocks at the corners during loading.
 - Opening the VR menu with both thumbsticks no longer triggers Eagle Vision.
 - DLSS "Ultra Quality" removed from the menu (it never worked).
+- The VR menu shows AFW once, with two choices ("Both eyes drawn" / "AFW"); the AFW mode that broke the picture edges is gone.
 
 ## 0.1.2 (27 November 2026)
 

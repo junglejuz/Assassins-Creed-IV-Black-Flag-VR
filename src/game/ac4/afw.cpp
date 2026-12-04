@@ -535,7 +535,7 @@ void reset_history() { g_realOk[0] = g_realOk[1] = false; }
 void install() {
     swprintf_s(g_settings,L"%s\\ac4vr.ini",log::data_dir());
     g_on=false; // native always starts selected; AFW is a deliberate live choice
-    g_mode=GetPrivateProfileIntW(L"AC4VR",L"AFWMode",2,g_settings);if(g_mode<1||g_mode>3)g_mode=2;   // ACB D13 (JJ 2026-11-23): previous-frame warp ghosts least
+    g_mode=GetPrivateProfileIntW(L"AC4VR",L"AFWMode",2,g_settings);if(g_mode<2||g_mode>3)g_mode=2;   // mode 1 retired from saved settings (JJ 2026-12-05: breaks the edges; `afw mode 1` stays a test command)   // ACB D13 (JJ 2026-11-23): previous-frame warp ghosts least
 }
 bool synth(ID3D11DeviceContext* c,int eye,ID3D11Texture2D* drawn,ID3D11Texture2D* other){return synth_internal(c,eye,drawn,other);}
 std::atomic<bool> g_loadAlways{false};   /* JJ 2026-11-27: severe ghosting on the running figure - DLSS in both eyes preferred */void set_load_always(bool v){g_loadAlways=v;}bool load_always(){return g_loadAlways.load(std::memory_order_relaxed);}
@@ -702,7 +702,7 @@ void settings_write(std::string& out) {
 }
 bool settings_read(const char* key, const char* val) {
     if (!strcmp(key, "afw")) { g_on.store(atoi(val) != 0); return true; }
-    if (!strcmp(key, "afw_mode")) { const int m = atoi(val); g_mode.store(m >= 1 && m <= 3 ? m : 3); return true; }
+    if (!strcmp(key, "afw_mode")) { const int m = atoi(val); g_mode.store(m >= 2 && m <= 3 ? m : 2); return true; }   // mode 1 ("this frame") retired: JJ 2026-12-05 "breaks it on the edges"
     return false;
 }
 
