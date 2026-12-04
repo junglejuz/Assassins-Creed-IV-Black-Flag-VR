@@ -5,6 +5,7 @@
 #include "scene.h"
 #include "core/gfx/blit.h"
 #include "core/util/log.h"
+#include "game/ac4/ac4_fx.h"
 #include "../../../helper64/dlss_shared.h"
 #include "../../../helper64/gpu_finish.h"
 #include <d3dcompiler.h>
@@ -52,6 +53,7 @@ struct Set {
  ComPtr<ID3D11Texture2D> texture[4];ComPtr<IDXGIKeyedMutex> mutex[4];ComPtr<ID3D11UnorderedAccessView> depth,motion;
  math::M previousProjection{},previousView{};bool previousValid{};unsigned rw{},rh{},ow{},oh{};int evaluatedMode{};bool centred{};
 };Set sets[2];
+math::M lastView[2]{},lastProjection[2]{};bool lastCamValid[2]{};unsigned objMvUsed[2]{},objMvMissing[2]{};   // OBJMV: each eye's camera of its last motion pass
 float halton(unsigned i,unsigned base){float f=1,r=0;while(i){f/=float(base);r+=f*(i%base);i/=base;}return r;}
 unsigned jitter_period(unsigned output,unsigned input){const double ratio=double(output)/input;return std::clamp(unsigned(std::ceil(8*ratio*ratio)),8u,128u);}
 // PIMAXSTART (Pimax Crystal player log 2026-10-17): start() used to wait here, on the render thread, at the FIRST 3D
@@ -103,16 +105,21 @@ bool compute_shader(){
  if(shader&&constants)return true;
  const char source[]=
  "Texture2D<float> depthT:register(t0);RWTexture2D<float> outD:register(u0);RWTexture2D<float2> outM:register(u1);"
- "cbuffer C:register(b0){float4 r0,r1,r2,r3;float4 size;float4 jit;float4 crop;float4 ds;}"
+ "Texture2D<float2> objT:register(t1);Texture2D<float2> objO:register(t2);" // OBJMV: object motion (NDC cur-prev): this eye's (om.x), the other eye's latest reprojected by q (om.w)
+ "cbuffer C:register(b0){float4 r0,r1,r2,r3;float4 size;float4 jit;float4 crop;float4 ds;float4 q0,q1,q2,q3;float4 om;float4 om2;}"
+ "float2 pick(Texture2D<float2> t,int2 p,int2 sz){int r=int(om2.x);float2 b=0;float bm=-1;for(int y=-r;y<=r;++y)for(int x=-r;x<=r;++x){float2 o=t.Load(int3(clamp(p+int2(x,y),int2(0,0),sz-1),0));if(all(abs(o)<4)&&(om2.y<=0||length(o*size.xy*.5)<om2.y)){float m=dot(o,o);if(m>bm){bm=m;b=o;}}}return b;}" // OBJDILATE: the largest object motion within om2.x px (edges flip between character and background each jittered frame)
  "[numthreads(8,8,1)]void main(uint3 id:SV_DispatchThreadID){if(id.x>=uint(size.x)||id.y>=uint(size.y))return;"
  "float2 uv=(float2(id.xy)+.5)*size.zw;float2 duv=uv*crop.xy+crop.zw;"
  "int2 xy=clamp(int2(duv*ds.xy),int2(0,0),int2(ds.xy)-1);float d=depthT.Load(int3(xy,0));outD[id.xy]=d;"
  "if(ds.w>.5?d<=ds.z+1e-7:d>=ds.z-1e-7)d=ds.z;" // clear depth is infinity for motion; NGX retains raw depth
  "float2 n=float2(uv.x*2-1,1-uv.y*2);float4 p=n.x*r0+n.y*r1+d*r2+r3;"
  "float2 mv=abs(p.w)>1e-6?p.xy/p.w-(n-jit.xy):float2(0,0);"
+ "if(om.x>.5){mv-=pick(objT,int2(duv*om.yz),int2(om.yz));}"
+ "if(om.w>.5){float4 pr=n.x*q0+n.y*q1+d*q2+q3;if(abs(pr.w)>1e-6){float2 rn=pr.xy/pr.w;float2 ruv=float2(rn.x*.5+.5,.5-rn.y*.5);"
+ "if(all(ruv>=0)&&all(ruv<1)){mv-=pick(objO,int2(ruv*om.yz),int2(om.yz));}}}"
  "mv=clamp(mv,float2(-2,-2),float2(2,2));outM[id.xy]=float2(mv.x*size.x*.5,-mv.y*size.y*.5);} ";
  ComPtr<ID3DBlob> bytes,error;if(FAILED(D3DCompile(source,sizeof(source)-1,"aa_camera_motion",nullptr,nullptr,"main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&bytes,&error)))return false;
- D3D11_BUFFER_DESC bd{};bd.ByteWidth=128;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;bd.Usage=D3D11_USAGE_DEFAULT;
+ D3D11_BUFFER_DESC bd{};bd.ByteWidth=256;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;bd.Usage=D3D11_USAGE_DEFAULT;
  return SUCCEEDED(device->CreateComputeShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&shader))&&SUCCEEDED(device->CreateBuffer(&bd,nullptr,&constants));
 }
 bool texture(Set& s,int i,unsigned w,unsigned h,DXGI_FORMAT format,bool uav,uint64_t& handle){
@@ -135,6 +142,43 @@ bool ensure_sets(unsigned rw,unsigned rh,unsigned ow,unsigned oh){
  sets[0]=std::move(candidate[0]);sets[1]=std::move(candidate[1]);memcpy(shared->handle,handles,sizeof(handles));shared->renderW=rw;shared->renderH=rh;shared->outW=ow;shared->outH=oh;
  MemoryBarrier();++shared->gen;BVR_LOG("[aa DLSS] actual render %ux%u -> DLSS %ux%u; independent eye textures/history",rw,rh,ow,oh);return true;
 }
+// MVCHECK (2026-12-01, JJ on the moving ship: "it smears when it [bobs], when it settles it gets sharper"; live A/B of objmv 0/1/2/3 gave a
+// trade-off, no winner - AC4_PLAN.md SHIPMV-2). `aa dlss mvcheck [n]`: for the next n eye frames (default 6 = 3 per eye, consecutive) the
+// DLSS colour input, depth and THREE motion variants of the SAME frame are saved: v0 camera only, v1 camera + own object term, v2 camera +
+// the other eye's reprojected object term. Every objmv mode is rebuilt from them offline (mode 3 = v1 + v2 - v0) and scored by warping
+// the eye's previous frame onto its next one (tools/mvcheck.py). Diagnostic only: stalls the render thread for the readback.
+std::atomic<int> mvCheckLeft{0};wchar_t mvCheckDir[MAX_PATH]{};ComPtr<ID3D11Texture2D> mvDbg;ComPtr<ID3D11UnorderedAccessView> mvDbgUav;
+bool mv_save(ID3D11Texture2D* t,const wchar_t* name,unsigned bpp){
+ D3D11_TEXTURE2D_DESC d{};t->GetDesc(&d);d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.MiscFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+ ComPtr<ID3D11Texture2D> st;if(FAILED(device->CreateTexture2D(&d,nullptr,&st)))return false;context->CopyResource(st.Get(),t);
+ D3D11_MAPPED_SUBRESOURCE m{};if(FAILED(context->Map(st.Get(),0,D3D11_MAP_READ,0,&m)))return false;
+ wchar_t path[MAX_PATH];swprintf_s(path,L"%s\\%s",mvCheckDir,name);FILE* f=nullptr;_wfopen_s(&f,path,L"wb");
+ if(f){for(unsigned y=0;y<d.Height;++y)fwrite(static_cast<const char*>(m.pData)+size_t(y)*m.RowPitch,1,size_t(d.Width)*bpp,f);fclose(f);}
+ context->Unmap(st.Get(),0);return f!=nullptr;}
+void mv_check(Set& s,const native::Camera& c,ID3D11ShaderResourceView* depth,float* cb,bool reset){
+ if(mvCheckLeft.load()<=0)return;const int left=mvCheckLeft.fetch_sub(1);if(left<=0)return;
+ if(!mvDbg||[&]{D3D11_TEXTURE2D_DESC d{};mvDbg->GetDesc(&d);return d.Width!=s.rw||d.Height!=s.rh;}()){
+  mvDbg.Reset();mvDbgUav.Reset();D3D11_TEXTURE2D_DESC d{};d.Width=s.rw;d.Height=s.rh;d.Format=DXGI_FORMAT_R32G32_FLOAT;d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;d.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
+  if(FAILED(device->CreateTexture2D(&d,nullptr,&mvDbg))||FAILED(device->CreateUnorderedAccessView(mvDbg.Get(),nullptr,&mvDbgUav))){BVR_LOG("[aa DLSS] MVCHECK: debug texture failed");mvCheckLeft=0;return;}}
+ const int other=1-c.eye;ID3D11ShaderResourceView* own=::bvr::ac4::fx::objmv_srv(c.eye);ID3D11ShaderResourceView* oth=::bvr::ac4::fx::objmv_srv(other);
+ float k[64];memcpy(k,cb,sizeof k);math::M q{};auto unj=c.projection;unj.v[2][0]-=2*c.jitterX/s.rw;unj.v[2][1]+=2*c.jitterY/s.rh;
+ const bool qok=oth&&lastCamValid[other]&&math::relative_projection(c.view,unj,lastView[other],lastProjection[other],q);if(qok)memcpy(k+32,q.v,64);
+ ID3D11ShaderResourceView* srcRef=own?own:oth;D3D11_TEXTURE2D_DESC od{};if(srcRef){ComPtr<ID3D11Resource> r;srcRef->GetResource(&r);ComPtr<ID3D11Texture2D> t;if(SUCCEEDED(r.As(&t)))t->GetDesc(&od);}
+ k[49]=float(od.Width);k[50]=float(od.Height);
+ const unsigned tick=unsigned(GetTickCount64()%100000000);wchar_t n[96];
+ ID3D11UnorderedAccessView* views[]={s.depth.Get(),mvDbgUav.Get()};ID3D11Buffer* buffers[]={constants.Get()};
+ for(int v=0;v<3;++v){k[48]=(v==1&&own)?1.f:0.f;k[51]=(v==2&&qok)?1.f:0.f;
+  context->UpdateSubresource(constants.Get(),0,nullptr,k,0,0);const float zero[4]{};context->ClearUnorderedAccessViewFloat(mvDbgUav.Get(),zero);
+  ID3D11ShaderResourceView* t1=v==1?own:nullptr,*t2=v==2&&qok?oth:nullptr;context->CSSetShader(shader.Get(),nullptr,0);context->CSSetShaderResources(0,1,&depth);context->CSSetShaderResources(1,1,&t1);context->CSSetShaderResources(2,1,&t2);
+  context->CSSetUnorderedAccessViews(0,2,views,nullptr);context->CSSetConstantBuffers(0,1,buffers);context->Dispatch((s.rw+7)/8,(s.rh+7)/8,1);
+  ID3D11UnorderedAccessView* nu[2]{};context->CSSetUnorderedAccessViews(0,2,nu,nullptr);
+  swprintf_s(n,L"e%d_g%u_v%d.f32x2",c.eye,c.generation,v);mv_save(mvDbg.Get(),n,8);}
+ context->UpdateSubresource(constants.Get(),0,nullptr,cb,0,0);
+ swprintf_s(n,L"e%d_g%u_colour.rgba8",c.eye,c.generation);mv_save(s.texture[0].Get(),n,4);
+ swprintf_s(n,L"e%d_g%u_depth.f32",c.eye,c.generation);mv_save(s.texture[1].Get(),n,4);
+ wchar_t mp[MAX_PATH];swprintf_s(mp,L"%s\\meta.txt",mvCheckDir);FILE* f=nullptr;_wfopen_s(&f,mp,L"a");
+ if(f){fprintf(f,"eye %d gen %u w %u h %u jitter %.5f %.5f mode %d own %d other %d reset %d objmv %d tick %u\n",c.eye,c.generation,s.rw,s.rh,c.jitterX,c.jitterY,0,own?1:0,qok?1:0,reset?1:0,::bvr::ac4::fx::objmv_mode(),tick);fclose(f);}
+ BVR_LOG("[aa DLSS] MVCHECK eye %d gen %u saved (own %d, other %d, reset %d) -> %ls",c.eye,c.generation,own?1:0,qok?1:0,reset?1:0,mvCheckDir);}
 bool motion(Set& s,const native::Camera& c,ID3D11ShaderResourceView* depth,bool reset){
  if(!compute_shader())return false;
  math::M transform{};
@@ -143,19 +187,31 @@ bool motion(Set& s,const native::Camera& c,ID3D11ShaderResourceView* depth,bool 
  if(!math::relative_projection(c.view,c.projection,current?c.view:s.previousView,current?unjittered:s.previousProjection,transform))return false;
  ComPtr<ID3D11Resource> dep;ComPtr<ID3D11Texture2D> depthTexture;depth->GetResource(&dep);if(FAILED(dep.As(&depthTexture)))return false;
  D3D11_TEXTURE2D_DESC dd{};depthTexture->GetDesc(&dd);
- float cb[32]{};memcpy(cb,transform.v,64);cb[16]=float(s.rw);cb[17]=float(s.rh);cb[18]=1.f/s.rw;cb[19]=1.f/s.rh;
+ float cb[64]{};memcpy(cb,transform.v,64);cb[16]=float(s.rw);cb[17]=float(s.rh);cb[18]=1.f/s.rw;cb[19]=1.f/s.rh;
  cb[20]=2*c.jitterX/s.rw;cb[21]=-2*c.jitterY/s.rh;memcpy(cb+24,c.crop,16);
  // The viewport occupies the upper-left of a possibly padded depth target.
  cb[24]*=float(c.width)/dd.Width;cb[25]*=float(c.height)/dd.Height;cb[26]*=float(c.width)/dd.Width;cb[27]*=float(c.height)/dd.Height;cb[28]=float(dd.Width);cb[29]=float(dd.Height);
  cb[30]=c.projection.v[2][2];cb[31]=c.projection.v[3][2]>0?1.f:0.f;
- ComPtr<ID3D11ComputeShader> oldShader;ComPtr<ID3D11ShaderResourceView> oldSrv;ComPtr<ID3D11Buffer> oldCb;ComPtr<ID3D11UnorderedAccessView> oldUav[2];
+ // OBJMV: object motion from the game's own motion target (ac4_fx). Mode 2: the left (held) frame takes the right eye's last one,
+ // looked up where this pixel's world point lands in the right eye's camera of that frame.
+ // The game's "previous frame" is the OTHER eye's frame (held stereo), so this eye's motion since its own last frame = its own object
+ // motion + the other eye's latest (mode 3). Mode 1 = own only; mode 2 = right eye's for both (left reprojected; the first idea).
+ ID3D11ShaderResourceView* own=nullptr,*oth=nullptr;const int om=c.afw?0:(::bvr::ac4::fx::objmv_mode());const int other=1-c.eye;
+ if(om==1||om==3||(om==2&&c.eye==1))own=::bvr::ac4::fx::objmv_srv(c.eye);
+ if(om==3||(om==2&&c.eye==0)){oth=::bvr::ac4::fx::objmv_srv(other);math::M q{};
+  if(oth&&lastCamValid[other]&&math::relative_projection(c.view,unjittered,lastView[other],lastProjection[other],q)){memcpy(cb+32,q.v,64);cb[51]=1;}else oth=nullptr;}
+ if(own||oth){ComPtr<ID3D11Resource> orr;(own?own:oth)->GetResource(&orr);ComPtr<ID3D11Texture2D> ot;D3D11_TEXTURE2D_DESC od{};if(SUCCEEDED(orr.As(&ot)))ot->GetDesc(&od);
+  cb[52]=float(::bvr::ac4::fx::objmv_dilate());cb[53]=float(::bvr::ac4::fx::objmv_gate());cb[48]=own?1.f:0.f;cb[49]=float(od.Width);cb[50]=float(od.Height);++objMvUsed[c.eye];}else ++objMvMissing[c.eye];
+ ID3D11ShaderResourceView* obj=own;
+ ComPtr<ID3D11ComputeShader> oldShader;ComPtr<ID3D11ShaderResourceView> oldSrv,oldSrv1,oldSrv2;context->CSGetShaderResources(1,1,&oldSrv1);context->CSGetShaderResources(2,1,&oldSrv2);ComPtr<ID3D11Buffer> oldCb;ComPtr<ID3D11UnorderedAccessView> oldUav[2];
  context->CSGetShader(&oldShader,nullptr,nullptr);context->CSGetShaderResources(0,1,&oldSrv);context->CSGetConstantBuffers(0,1,&oldCb);context->CSGetUnorderedAccessViews(0,1,&oldUav[0]);context->CSGetUnorderedAccessViews(1,1,&oldUav[1]);
  context->UpdateSubresource(constants.Get(),0,nullptr,cb,0,0);ID3D11UnorderedAccessView* views[]={s.depth.Get(),s.motion.Get()};ID3D11Buffer* buffers[]={constants.Get()};
  // Clear vectors every time; a missing dispatch cannot expose stale motion.
- const float zero[4]{};context->ClearUnorderedAccessViewFloat(s.motion.Get(),zero);context->CSSetShader(shader.Get(),nullptr,0);context->CSSetShaderResources(0,1,&depth);context->CSSetUnorderedAccessViews(0,2,views,nullptr);context->CSSetConstantBuffers(0,1,buffers);context->Dispatch((s.rw+7)/8,(s.rh+7)/8,1);
- ID3D11ShaderResourceView* nullSrv{};ID3D11UnorderedAccessView* nullViews[2]{};context->CSSetShaderResources(0,1,&nullSrv);context->CSSetUnorderedAccessViews(0,2,nullViews,nullptr);
+ const float zero[4]{};context->ClearUnorderedAccessViewFloat(s.motion.Get(),zero);context->CSSetShader(shader.Get(),nullptr,0);context->CSSetShaderResources(0,1,&depth);context->CSSetShaderResources(1,1,&obj);context->CSSetShaderResources(2,1,&oth);context->CSSetUnorderedAccessViews(0,2,views,nullptr);context->CSSetConstantBuffers(0,1,buffers);context->Dispatch((s.rw+7)/8,(s.rh+7)/8,1);
+ {ID3D11UnorderedAccessView* nu[2]{};context->CSSetUnorderedAccessViews(0,2,nu,nullptr);} mv_check(s,c,depth,cb,reset);
+ ID3D11ShaderResourceView* nullSrv{};ID3D11UnorderedAccessView* nullViews[2]{};context->CSSetShaderResources(0,1,&nullSrv);context->CSSetShaderResources(1,1,&nullSrv);context->CSSetShaderResources(2,1,&nullSrv);context->CSSetUnorderedAccessViews(0,2,nullViews,nullptr);{auto* o1=oldSrv1.Get();context->CSSetShaderResources(1,1,&o1);auto* o2=oldSrv2.Get();context->CSSetShaderResources(2,1,&o2);}
  auto* os=oldSrv.Get();auto* ob=oldCb.Get();ID3D11UnorderedAccessView* ou[]={oldUav[0].Get(),oldUav[1].Get()};context->CSSetShader(oldShader.Get(),nullptr,0);context->CSSetShaderResources(0,1,&os);context->CSSetConstantBuffers(0,1,&ob);context->CSSetUnorderedAccessViews(0,2,ou,nullptr);
- s.previousProjection=unjittered;return true;
+ s.previousProjection=unjittered;if(!c.afw&&(c.eye==0||c.eye==1)){lastView[c.eye]=c.view;lastProjection[c.eye]=unjittered;lastCamValid[c.eye]=true;}return true;
 }
 ULONGLONG faultAt{};unsigned retries{};ULONGLONG retryWindow{};
 void failure(const char* reason){running=false;fault=true;faultAt=GetTickCount64();++fallbacks;BVR_LOG("[aa DLSS] stopped: %s; stock scene until the retry in 5 s",reason);}
@@ -297,7 +353,11 @@ int driver_preset(){return shared&&shared->driverPreset>0&&shared->driverPreset<
 void set_mode(int m,bool persist){requested=std::clamp(m,0,5);++resetEpoch;running=false;if(persist&&settings[0]){wchar_t text[8];swprintf_s(text,L"%d",requested.load());WritePrivateProfileStringW(L"AC4VR",L"DLSSMode",text,settings);}BVR_LOG("[aa DLSS] requested mode %d",requested.load());}
 int mode(){return requested;}
 bool active(){return running&&!fault;}
-bool jitter(unsigned generation,unsigned w,unsigned h,float&x,float&y){x=y=0;if(!active()||!mode()||!w||!h)return false;const unsigned count=sets[0].ow&&sets[0].rw?jitter_period(sets[0].ow,sets[0].rw):8;const unsigned phase=generation%count+1;x=halton(phase,2)-.5f;y=halton(phase,3)-.5f;return true;}
+// JITSCALE (2026-12-03, TREMBLE: the near ground trembles with the head and the game camera still): `aa dlss jitter <0..1>` scales the sub-pixel
+// jitter (projection and DLSS alike), not saved; 0 = no jitter = DLSS reconstruction from a still picture.
+std::atomic<float> jitScale{1.f};
+void set_jitter_scale(float s){jitScale=std::clamp(s,0.f,1.f);BVR_LOG("[aa DLSS] JITSCALE %.2f (1 = normal, 0 = no sub-pixel jitter)",jitScale.load());}
+bool jitter(unsigned generation,unsigned w,unsigned h,float&x,float&y){x=y=0;if(!active()||!mode()||!w||!h)return false;const unsigned count=sets[0].ow&&sets[0].rw?jitter_period(sets[0].ow,sets[0].rw):8;const unsigned phase=generation%count+1;const float k=jitScale.load(std::memory_order_relaxed);x=(halton(phase,2)-.5f)*k;y=(halton(phase,3)-.5f)*k;return true;}
 bool process(ID3D11DeviceContext* ctx,const native::Camera& c,ID3D11Texture2D* scene,ID3D11ShaderResourceView* depth,ID3D11Texture2D* out,bool deferLeftAllowed){
  retry_after_fault(false);
  if((!c.eye||c.afw)&&pending[0].valid)complete_left(out,false); // interrupted pair: finish ownership before reuse
@@ -316,6 +376,7 @@ bool left_pending(){return pending[0].valid;}
 bool overlap(){return overlapEnabled;}
 void set_overlap(bool value,bool persist){overlapEnabled=value;if(persist&&settings[0])WritePrivateProfileStringW(L"AC4VR",L"DLSSOverlap",value?L"1":L"0",settings);BVR_LOG("[aa DLSS] native transfer %s (applies at next LEFT)",value?"overlap":"synchronous safe");}
 void reset(){++resetEpoch;running=false;retry_after_fault(true);}
+void mvcheck(int n){wchar_t d[MAX_PATH];swprintf_s(d,L"%s\\captures\\mvcheck_%llu",log::data_dir(),GetTickCount64());CreateDirectoryW(d,nullptr);wcscpy_s(mvCheckDir,d);mvCheckLeft=std::clamp(n,2,12);BVR_LOG("[aa DLSS] MVCHECK: next %d eye frames -> %ls",mvCheckLeft.load(),d);}
 void shutdown(){
  reset();if(device&&context)finish.wait(device.Get(),context.Get(),2000);for(auto& s:sets)s=Set{};shader.Reset();constants.Reset();inputFence.Reset();outputFence.Reset();fenceContext.Reset();
  if(finish.query)finish.query->Release();if(finish.c4)finish.c4->Release();if(finish.fence)finish.fence->Release();if(finish.ev)CloseHandle(finish.ev);finish={};
@@ -324,7 +385,7 @@ void shutdown(){
  if(outputEvent){CloseHandle(outputEvent);outputEvent=nullptr;}if(shared){UnmapViewOfFile(shared);shared=nullptr;}
  for(auto* h:{&mapping,&request,&done})if(*h){CloseHandle(*h);*h=nullptr;}
 }
-void status_line(char* out,unsigned n){snprintf(out,n,"requested=%d active=%u fault=%u evaluations=%u fallback=%u noDepth=%u ngx=%d evaluatedMode=%d input=%ux%u output=%ux%u cameraMotionOnly=1 preset=%d driverPreset=%d jitterPhases=%u overlap=%u sync=%d queuedLeft=%u blockedWaits=%u blockedAvgMs=%.3f fenceTimeouts=%u",mode(),active(),fault.load(),evaluations.load(),fallbacks.load(),noDepth.load(),shared?shared->ngxState:0,shared?shared->evaluatedMode:0,shared?shared->renderW:0,shared?shared->renderH:0,shared?shared->outW:0,shared?shared->outH:0,presetChoice.load(),shared?shared->driverPreset:0,sets[0].ow&&sets[0].rw?jitter_period(sets[0].ow,sets[0].rw):0,overlap(),shared?shared->syncMode:0,queuedLeft,pairWaits,pairWaits?pairWaitTotal/pairWaits:0,shared?shared->fenceWaitTimeouts:0);}
+void status_line(char* out,unsigned n){snprintf(out,n,"requested=%d active=%u fault=%u evaluations=%u fallback=%u noDepth=%u ngx=%d evaluatedMode=%d input=%ux%u output=%ux%u objMv=%d objUsed=%u/%u objMissing=%u/%u preset=%d driverPreset=%d jitterPhases=%u overlap=%u sync=%d queuedLeft=%u blockedWaits=%u blockedAvgMs=%.3f fenceTimeouts=%u",mode(),active(),fault.load(),evaluations.load(),fallbacks.load(),noDepth.load(),shared?shared->ngxState:0,shared?shared->evaluatedMode:0,shared?shared->renderW:0,shared?shared->renderH:0,shared?shared->outW:0,shared?shared->outH:0,::bvr::ac4::fx::objmv_mode(),objMvUsed[0],objMvUsed[1],objMvMissing[0],objMvMissing[1],presetChoice.load(),shared?shared->driverPreset:0,sets[0].ow&&sets[0].rw?jitter_period(sets[0].ow,sets[0].rw):0,overlap(),shared?shared->syncMode:0,queuedLeft,pairWaits,pairWaits?pairWaitTotal/pairWaits:0,shared?shared->fenceWaitTimeouts:0);}
 void status(){char line[768]{};status_line(line,sizeof(line));BVR_LOG("[aa DLSS] %s completionTimeouts=%u helperGpuMs=%.3f helperStartingFrames=%u",line,timeouts.load(),shared?shared->gpuMs:0,helperWaits.load());}
 void prewarm(ID3D11Device* d){if(d&&mode()&&!initTried)start(d);}
 void draw_ui(){

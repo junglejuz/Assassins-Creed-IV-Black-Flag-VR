@@ -24,4 +24,12 @@ uint64_t present_count();
 // multi-threaded render attribution - session 26, BS2 substrate work).
 uint32_t last_present_tid();
 
+// AC4VR WINLIVE (2026-11-28): a game hook run inside the ResizeBuffers detour BEFORE the real call. It may drop the game side's
+// back-buffer references and change the size passed on (width / height in, out). Null = unchanged behaviour.
+using PreResizeHook = void (*)(IDXGISwapChain* sc, unsigned& width, unsigned& height);
+void set_pre_resize_hook(PreResizeHook fn);
+// The game hook after the real call (hr = its result).
+using PostResizeHook = void (*)(IDXGISwapChain* sc, unsigned width, unsigned height, long hr);
+void set_post_resize_hook(PostResizeHook fn);
+
 } // namespace bvr::d3d11_hook

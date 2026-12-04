@@ -80,6 +80,9 @@ void set_draw_indexed_hook(DrawIndexedHookFn fn);
 // AC4VR B6: census tap for DrawInstanced / DrawIndexedInstanced (instance count; observe only).
 using DrawInstancedTapFn = void (*)(::ID3D11DeviceContext* ctx, unsigned instances);
 void set_draw_instanced_tap(DrawInstancedTapFn fn);
+// MKINST (AC4VR 2026-11-30): return true = the call was handled (the original is NOT issued). Our own re-issue runs under ScopedSuppress.
+using DrawInstancedSkipFn = bool (*)(::ID3D11DeviceContext* ctx, bool indexed, unsigned count, unsigned instances, unsigned start, int base, unsigned startInstance);
+void set_draw_instanced_skip(DrawInstancedSkipFn fn);
 // RSSetViewports tap: may edit vps (n entries) in place; return true to use the edited copy.
 using ViewportTapFn = bool (*)(::ID3D11DeviceContext* ctx, unsigned n, void* vps); // vps = D3D11_VIEWPORT[n]
 void set_viewport_tap(ViewportTapFn fn);

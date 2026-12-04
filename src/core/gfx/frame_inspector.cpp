@@ -21,6 +21,7 @@
 #include <d3d11.h>
 #include <intrin.h>
 #include <MinHook.h>
+#include "core/gfx/ctx_twin.h"
 
 #include <imgui.h>
 
@@ -232,6 +233,7 @@ using UpdateSubResFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Reso
 using ExecCmdListFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
 DrawAutoFn g_origDrawAuto = nullptr;
 std::atomic<DrawInstancedTapFn> g_instTap{nullptr};   // AC4VR B6 census
+std::atomic<DrawInstancedSkipFn> g_instSkip{nullptr};   // MKINST
 DispatchFn g_origDispatch = nullptr;
 CopySubResFn g_origCopySubRes = nullptr;
 CopyResFn g_origCopyRes = nullptr;
@@ -854,6 +856,7 @@ void STDMETHODCALLTYPE DrawIndexedInstancedDetour(ID3D11DeviceContext* ctx, UINT
         --t_suppress;
     }
     if (t_suppress == 0) if (DrawInstancedTapFn f = g_instTap.load(std::memory_order_relaxed)) f(ctx, instances);
+    if (t_suppress == 0) if (DrawInstancedSkipFn s = g_instSkip.load(std::memory_order_relaxed)) if (s(ctx, true, indexCount, instances, startIndex, baseVertex, startInstance)) return;
     g_origDrawIndexedInstanced(ctx, indexCount, instances, startIndex, baseVertex, startInstance);
 }
 
@@ -870,6 +873,7 @@ void STDMETHODCALLTYPE DrawInstancedDetour(ID3D11DeviceContext* ctx, UINT vertex
         --t_suppress;
     }
     if (t_suppress == 0) if (DrawInstancedTapFn f = g_instTap.load(std::memory_order_relaxed)) f(ctx, instances);
+    if (t_suppress == 0) if (DrawInstancedSkipFn s = g_instSkip.load(std::memory_order_relaxed)) if (s(ctx, false, vertexCount, instances, startVertex, 0, startInstance)) return;
     g_origDrawInstanced(ctx, vertexCount, instances, startVertex, startInstance);
 }
 
@@ -877,6 +881,7 @@ void STDMETHODCALLTYPE OMSetRenderTargetsDetour(ID3D11DeviceContext* ctx, UINT n
                                                 ID3D11RenderTargetView* const* rtvs,
                                                 ID3D11DepthStencilView* dsv) {
     g_callCensus[CxSetRT].fetch_add(1, std::memory_order_relaxed);
+    ::bvr::gfx::ctxtwin::poll(ctx);   // CTXTWIN: catch one-frame function swaps (AKN TW1) between Presents
     if (t_suppress == 0) bvr::hud::on_setrt(numViews, rtvs, dsv);
     if (t_suppress == 0) bvr::gfx_hud::on_setrt(numViews, rtvs, dsv);
     // AC4VR HUDSHEET: the adapter may substitute the binding (UI drawn into its own sheet + depth-stencil).
@@ -1327,8 +1332,9 @@ bool install(void** ctxVtable) {
 
     int hooked = 0;
     for (const Slot& s : slots) {
-        MH_STATUS status = MH_CreateHook(ctxVtable[s.index], s.detour, s.original);
-        if (status == MH_OK) status = MH_QueueEnableHook(ctxVtable[s.index]);
+        void* target = ctxVtable[s.index];
+        MH_STATUS status = MH_CreateHook(target, s.detour, s.original);
+        if (status == MH_OK) status = MH_QueueEnableHook(target);
         if (status == MH_OK) {
             ++hooked;
         } else {
@@ -1336,7 +1342,20 @@ bool install(void** ctxVtable) {
         }
     }
     const int total = static_cast<int>(sizeof(slots) / sizeof(slots[0]));
-    BVR_LOG("[gfx] frame inspector: %d/%d context slots hooked", hooked, total);
+    // CTXTWIN: d3d11 may later switch these slots to other functions (multithread protection: OFXR Bridge, UNFOCUSLOCK); ctxtwin::poll
+    // (every Present) hooks each new one with a locking thunk around the same detour.
+    namespace ct = ::bvr::gfx::ctxtwin;
+    ct::set_table(ctxVtable);
+    ct::track<&DrawIndexedDetour>(12, ctxVtable[12], "DrawIndexed"); ct::track<&DrawDetour>(13, ctxVtable[13], "Draw");
+    ct::track<&DrawIndexedInstancedDetour>(20, ctxVtable[20], "DrawIndexedInstanced"); ct::track<&DrawInstancedDetour>(21, ctxVtable[21], "DrawInstanced");
+    ct::track<&OMSetRenderTargetsDetour>(33, ctxVtable[33], "OMSetRenderTargets"); ct::track<&ClearRtvDetour>(50, ctxVtable[50], "ClearRenderTargetView");
+    ct::track<&ClearDsvDetour>(53, ctxVtable[53], "ClearDepthStencilView"); ct::track<&MapDetour>(14, ctxVtable[14], "Map"); ct::track<&UnmapDetour>(15, ctxVtable[15], "Unmap");
+    ct::track<&DrawAutoDetour>(38, ctxVtable[38], "DrawAuto"); ct::track<&DispatchDetour>(41, ctxVtable[41], "Dispatch");
+    ct::track<&CopySubResDetour>(46, ctxVtable[46], "CopySubresourceRegion"); ct::track<&CopyResDetour>(47, ctxVtable[47], "CopyResource");
+    ct::track<&UpdateSubResDetour>(48, ctxVtable[48], "UpdateSubresource"); ct::track<&ExecCmdListDetour>(58, ctxVtable[58], "ExecuteCommandList");
+    ct::track<&RSSetViewportsDetour>(44, ctxVtable[44], "RSSetViewports"); ct::track<&RSSetScissorRectsDetour>(45, ctxVtable[45], "RSSetScissorRects");
+    ct::track<&PSSetSamplersDetour>(10, ctxVtable[10], "PSSetSamplers");
+    BVR_LOG("[gfx] frame inspector: %d/%d context slots hooked (CTXTWIN watches them for switched functions)", hooked, total);
     const bool enabled = MH_ApplyQueued() == MH_OK;
     return hooked == total && enabled;
 }
@@ -1430,6 +1449,7 @@ bool latest_cb_watch(float* out, uint32_t count, uint64_t* ageMs) {
 std::atomic<int> g_armCount{0}; // windows left to record (consecutive presents)
 
 void set_draw_instanced_tap(DrawInstancedTapFn fn) { g_instTap.store(fn, std::memory_order_relaxed); }
+void set_draw_instanced_skip(DrawInstancedSkipFn fn) { g_instSkip.store(fn, std::memory_order_relaxed); }
 void set_draw_indexed_hook(DrawIndexedHookFn fn) { g_drawIdxHook.store(fn, std::memory_order_relaxed); }
 void set_upload_tap(UploadTapFn fn) { g_uploadTap.store(fn, std::memory_order_relaxed); }
 void set_cb_patch(CbPatchFn fn) { g_cbPatch.store(fn, std::memory_order_relaxed); }

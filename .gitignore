@@ -32,3 +32,5 @@ tools/*
 # vendored SDK CI files (pushing workflows needs extra token scope)
 third_party/*/.github/
 third_party/*/.azure-pipelines/
+ghidra/
+WINDOW_PORT_SPEC.md

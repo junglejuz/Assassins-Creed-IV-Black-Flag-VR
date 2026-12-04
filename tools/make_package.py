@@ -8,7 +8,7 @@ import argparse, hashlib, os, re, shutil, sys, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-VERSION = '0.1.2'
+VERSION = '0.2.0'
 ap = argparse.ArgumentParser()
 ap.add_argument('--settings', default=os.path.join(os.environ.get('LOCALAPPDATA', ''), 'AC4VR', 'ac4vr.ini'))
 ap.add_argument('--installed', default=r"E:\Games\Steam\steamapps\common\Assassin's Creed IV Black Flag")
@@ -32,7 +32,7 @@ for f in ('Install-BlackFlagVR.bat', 'Install-BlackFlagVR.ps1', 'Uninstall-Black
 for f in ("Assassin's Creed IV Black Flag VR.bat", "Assassin's Creed IV Black Flag VR (SteamVR).bat"):
     put(os.path.join(HERE, f), f)
 rel = os.path.join(ROOT, 'build', 'Release')
-for f in ('version.dll', 'ac4vr.dll', 'xinput1_3.dll'):
+for f in ('version.dll', 'ac4vr.dll', 'ac4vr_headaim.dll', 'xinput1_3.dll'):
     put(os.path.join(rel, f), f)
 ad = os.path.join('files', 'ac4vr')
 put(os.path.join(HERE, 'AC4-Launch-VR.ps1'), os.path.join(ad, 'Launch-VR.ps1'))
@@ -54,8 +54,10 @@ put(os.path.join(ROOT, 'THIRD_PARTY_NOTICES.md'), os.path.join(ad, 'THIRD_PARTY_
 put(os.path.join(ROOT, 'README.md'), 'README.md')
 
 # JJ's tested settings; machine-specific and test-only keys are taken out (OFXR is his own add-on, not part of the setup).
-st = open(a.settings, encoding='latin-1').read()
+raw = open(a.settings, 'rb').read()   # the mod writes UTF-16 once a key holds non-ASCII (WritePrivateProfileStringW); ship plain text
+st = raw.decode('utf-16') if raw[:2] in (bytes([0xFF, 0xFE]), bytes([0xFE, 0xFF])) else raw.decode('latin-1')
 st = re.sub(r'(?im)^(AllowOfxr)\s*=.*\r?\n?', '', st)
+st = re.sub(r'(?im)^Window[ \t]*=[^\r\n]*', 'Window=0', st)   # players start in the full view (JJ's last session may end on the 3D screen)
 open(os.path.join(stage, 'files', 'ac4vr.ini'), 'w', encoding='latin-1', newline='\r\n').write(st.replace('\r\n', '\n'))
 open(os.path.join(stage, 'files', 'version.txt'), 'w', newline='\n').write(VERSION + '\n')
 
@@ -69,7 +71,7 @@ for dp, _, fs in os.walk(stage):
             if b.count(b'\n') != b.count(b'\r\n'): bad.append(f + ': not CRLF')
 if b'[ac4vr-proxy]' not in open(os.path.join(stage, 'version.dll'), 'rb').read(): bad.append('version.dll is not ours')
 if b'BVR_SetPostGetStateHook' not in open(os.path.join(stage, 'xinput1_3.dll'), 'rb').read(): bad.append('xinput1_3.dll is not ours')
-for f in ('version.dll', 'ac4vr.dll', 'xinput1_3.dll'):
+for f in ('version.dll', 'ac4vr.dll', 'ac4vr_headaim.dll', 'xinput1_3.dll'):
     g = os.path.join(a.installed, f)
     if os.path.exists(g) and h(g) != h(os.path.join(stage, f)): bad.append(f + ' differs from the installed (tested) build')
 st = open(os.path.join(stage, 'files', 'ac4vr.ini'), encoding='latin-1').read()

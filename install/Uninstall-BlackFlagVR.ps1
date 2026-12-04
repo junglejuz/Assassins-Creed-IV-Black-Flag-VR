@@ -47,7 +47,7 @@ if (-not $Yes) {
 
 # ---- the mod's files ------------------------------------------------------------------------------
 foreach ($n in $Ours.Keys) { $p = Join-Path $GameDir $n; if (Has-Text $p $Ours[$n]) { Remove-Item -LiteralPath $p -Force } }
-foreach ($f in 'ac4vr.dll', 'ac4vr.pdb', "$Name.bat", "$Name (SteamVR).bat") {
+foreach ($f in 'ac4vr.dll', 'ac4vr.pdb', 'ac4vr_headaim.dll', 'ac4vr_headaim.pdb', "$Name.bat", "$Name (SteamVR).bat") {
     $p = Join-Path $GameDir $f; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
 }
 $p = Join-Path $GameDir 'ac4vr'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }

@@ -13,12 +13,18 @@ tracking. Free, not for sale.
   then draws the right eye. Both eyes see exactly the same scene, from their own position, so depth is correct everywhere, from Edward
   to the horizon.
 - **Head tracking.** Look around freely; the camera follows your head. Each eye gets the headset's own lens shape and picture size.
+- **Aim with your head.** While you hold the aim button, the camera and Edward's gun follow where you look. Let go and the camera goes
+  back to the game's own view. You can switch it off in the VR menu (View > Aim with your head).
+- **The gun's reticle sits in the world**, on whatever you are aiming at and at its depth, so you can see where the shot will land.
 - **DLSS for each eye** (NVIDIA RTX graphics cards): sharper and faster than the game's own resolution. You choose the mode in the VR menu.
 - **Optional frame doubling (AFW)**: fills in every other frame from the last one, for a smoother picture on slower PCs. Off by default.
 - **HUD and menus you can read.** The HUD floats in front of you at a comfortable depth. The pause screen and the map open on a
-  steady floating panel. Markers sit on the objects they point at, at the right depth.
+  steady floating panel. Markers sit on the objects they point at, at the right depth. Loot and skinning pop-ups appear in 3D
+  next to Edward, with their banners.
 - **Loading screens in 3D** (the Animus hologram), steady and sharp.
-- **Play on a big 3D screen**: an optional mode that shows the game on a large floating screen instead of around you.
+- **Play on a big 3D screen**: an optional mode that shows the game on a large floating screen instead of around you. You can switch it
+  on and off while you play. With "Lean to look around" on, moving your head looks around the screen like a window, while turning
+  your head never turns the camera.
 - **In-headset VR menu**: hold both thumbsticks down (or press F10) for settings: DLSS, picture size, HUD size and distance, and more.
   Your settings are saved.
 - Lens flares, raindrops on the lens and the dirt on the lens are removed (they cannot be seen properly in stereo).
@@ -52,6 +58,12 @@ A 3D-vision fix (3Dmigoto / geo-11) or ReShade in the game folder stops the VR m
 
 A second shortcut, **Assassin's Creed IV Black Flag VR (SteamVR)**, starts the mod with SteamVR whatever your active runtime is. It has
 not been tested yet.
+
+## Known issues
+
+- When you start aiming, Edward raises his gun during the camera zoom but only turns it to where you are looking once the reticle
+  appears.
+- After firing with the camera tilted up or down, the camera can kick up briefly.
 
 ## Uninstall
 

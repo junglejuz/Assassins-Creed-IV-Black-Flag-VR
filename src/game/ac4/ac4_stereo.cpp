@@ -20,6 +20,8 @@
 #include <vector>
 #include "core/vr/openxr_runtime.h"
 #include "core/input/xinput_bridge.h"
+#include <climits>
+#include <vector>
 #include "game/ac4/ac4_fx.h"
 #include "core/ui/overlay.h"
 #include "core/util/log.h"
@@ -105,6 +107,8 @@ std::atomic<bool> forceFull{true};       // `ac4 fullview on|off`: view rectangl
 std::atomic<bool> lensHold{true};
 std::atomic<bool> rayFix{true};          // RAYFIX: screen-ray constants of the exact lens (shadows offset from the character, JJ 2026-11-21)
 float savedRays[4]{}; bool raysWritten{}; std::atomic<int> raySign{-1}; std::atomic<int> rayMode{0};   // RAYFIX offset sign (+1 / -1 / 0 = scales only); mode 1 = offsets only at +0x1B0        // exact lens kept in camera +0xF0 for the whole eye frame
+std::atomic<float> markerTilt{1.f};   // MARKERTILT
+std::atomic<bool> markerFacePos{true};   // MARKERFACEPOS
 std::atomic<bool> keepPitch{true};
 std::atomic<float> worldScale{1.f};
 std::atomic<float> menuWorld{0.f};   // MENUWORLD (0 = auto: card at the panel's HUD distance) (2026-11-26): eye separation x this while a menu is up (the game parks the hologram card ~arm's length from its camera)
@@ -114,7 +118,7 @@ wchar_t settingsPath[MAX_PATH]{};
 // Loads: free-run between the engine's StartLoadingEvent / EndLoadingEvent (ACB R6), no hold.
 std::atomic<bool> loadRec{false};   // LOADREC (see load_capture_due)
 std::atomic<bool> engineLoading{false}; std::atomic<unsigned> loadStarts{}, loadEnds{}; std::atomic<ULONGLONG> engineLoadAt{}, loadedAt{};
-std::atomic<bool> freeLoads{true};
+std::atomic<bool> freeLoads{false};   // LOADPACED (2026-11-29, sim): AC4 loads are not frame-bound (paced 4.8/8.3 s vs free 4.7/8.2 s); free-run only made the 3D-screen loading uneven. ini FreeLoads=1 = old
 // LOADRECENTRE (2026-11-24, JJ: in the loading hologram "The main character is offset to the left. He should be in the middle"):
 // the eyes keep the forward direction stored when gameplay was entered, so a load started while facing elsewhere shows Edward off to
 // the side. Each load now re-centres on the current head direction. `aa ac4 loadrecentre on|off` (ini LoadRecentre, default on).
@@ -132,13 +136,15 @@ void forget_cams();   // AUDIT R3/R4 (defined after camsys_copy)
 void* __fastcall startEv_h(void* c, void* e) {
     ++loadStarts; engineLoadAt = GetTickCount64(); forget_cams();
     if (loadRecentre.load() && !engineLoading.load()) { recentre = true; BVR_LOG("[ac4 load] LOADRECENTRE: hologram centred on the current head direction"); }
-    if (!engineLoading.exchange(true)) { BVR_LOG("[ac4 load] StartLoadingEvent - game free-runs until EndLoadingEvent"); if (freeLoads) vr::set_force_detach(true); }
+    vr::set_engine_loading(true);   // LOADBOXES v2
+    if (!engineLoading.exchange(true)) { BVR_LOG("[ac4 load] StartLoadingEvent - %s", freeLoads.load() ? "game free-runs until EndLoadingEvent" : "paced (LOADPACED)"); if (freeLoads) vr::set_force_detach(true); }
     return startEvO(c, e);
 }
 // MENUS (port of ACBVR R11-R21, JJ 2026-11-21: "The map screen and the pause screen ... the HUD element for them is way too close to
 // the camera and it's a bit skewed"): the game's own update condition per world. G = the worlds that ran without a pause for 2 s
 // in gameplay, chosen ONCE after a load (STICKYG); a menu is up while a world of G reports paused (3 frames of hysteresis).
 // The menu UI then goes on the runtime's MENU quad (further away, re-placed straight ahead when it opens: set_hud_menu_now).
+std::atomic<int> menuSrc{0}; std::atomic<unsigned> pauseHoldMs{3000}; std::atomic<unsigned> msrcUpd{}, msrcSkip{};
 SRWLOCK menuLock = SRWLOCK_INIT; void* mWorld[8]{}; bool mRan[8]{}, mPaused[8]{}; unsigned mCount{}; void* gWorlds[8]{}; unsigned gCount{};
 std::atomic<bool> resetG{false}, menuNow{false}; unsigned pausedFrames{}, runFrames{};
 // TITLEFLAT (2026-11-27, JJ: after "quit to the main menu" it "stays in a 3D environment" with the HUD split): the front-end world
@@ -155,6 +161,7 @@ void menu_note(void* w, bool run) {
 }
 void* __fastcall endEv_h(void* c, void* e) {
     ++loadEnds; resetG = true;
+    vr::set_engine_loading(false);   // LOADBOXES v2
     if (engineLoading.exchange(false)) { BVR_LOG("[ac4 load] EndLoadingEvent after %.1f s - paced again", (GetTickCount64() - engineLoadAt.load()) / 1000.0); vr::set_force_detach(false); loadedAt = GetTickCount64(); }
     return endEvO(c, e);
 }
@@ -168,6 +175,54 @@ std::atomic<bool> branchesSafe{false}; std::atomic<unsigned> branchPauses{}, bra
 std::atomic<unsigned> gameRunThisFrame{}, gamePausedThisFrame{};
 std::atomic<void*> world{};
 std::atomic<bool> holdFrame{}, holdAllowed{};
+// FREEZE (2026-12-01, JJ: "a way of freezing the motion of the water so I could see exactly what's going on"): every gameplay frame is
+// treated like the held frame for the CLOCK (no timer, step 0) and the update BRANCHES (paused) - never one without the other (ACB
+// NaN bones) - while the eyes keep alternating and the head keeps working. Not during loads. `aa ac4 freeze on|off` (not saved).
+std::atomic<bool> freezeWorld{false}, freezeNow{};
+// REFLCULL (2026-12-01, JJ: "The most obvious thing is still the reflection pop when rolling the head"; trace level 29 vs rolled 39
+// reflection draws at one spot): the planar reflection has its own culling job ("ReflectionsCulling" -> 0x916280 -> 0x915E90), which
+// tests every object with 0x8B6470 against the reflection view's frustum (view+0x2BC, not built by 0x8ADA60) and skips it at
+// 0x915F6C `test [ebp-0x1C], eax; je +9`. `aa ac4 reflcull off` = those 5 bytes -> `mov eax, [ebp-0x1C]; nop; nop` (every object
+// goes into the reflection with the full pass mask: no pop, more draws); `on` = the game's bytes. Default on (as the game).
+struct CullSite { uintptr_t at; unsigned char orig[5], all[5]; };
+// site 1 = the "ReflectionsCulling" job loop (0x915E90); site 2 = the list-culling loop 0x8BAF60 (same visibility test 0x8B6470, a
+// list of objects against any view - may serve the main view too: test switch, costs draws). FROZEN world, island (03:09): culling on
+// level 31 vs rolled 49 reflection draws; site 1 off: level 64 vs rolled 45 -> a second stage still depends on the roll.
+const CullSite kCullSites[2]{{0x915F6C, {0x85, 0x45, 0xE4, 0x74, 0x09}, {0x8B, 0x45, 0xE4, 0x90, 0x90}},
+                             {0x8BB01A, {0x85, 0x45, 0xE4, 0x74, 0x0C}, {0x8B, 0x45, 0xE4, 0x90, 0x90}}};
+bool cull_site_set(const CullSite& c, bool all) {
+    unsigned char* p = reinterpret_cast<unsigned char*>(va(c.at)); unsigned char cur[5]{}; if (!read(p, cur, 5)) return false;
+    if (memcmp(cur, c.orig, 5) && memcmp(cur, c.all, 5)) { BVR_LOG("[ac4 reflcull] bytes at %08X unexpected (%02X %02X %02X %02X %02X) - not patched", unsigned(c.at), cur[0], cur[1], cur[2], cur[3], cur[4]); return false; }
+    DWORD old = 0; if (!VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old)) return false;
+    memcpy(p, all ? c.all : c.orig, 5); VirtualProtect(p, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 5); return true;
+}
+// REFLSIZE (2026-12-01): the pop on head roll = the visibility test 0x8B6470's SCREEN-SIZE cull: it projects the object's 8 box corners
+// through view+0x410, takes the screen-aligned rectangle and culls when its area < (view+0x3FC)^2. A rolled reflection camera tilts
+// every box on screen -> bigger rectangle -> small objects pass only while rolled (frozen counts 28 -> 46, only additions). Hooks on the
+// reflection culling job loop 0x915E90(view, idx, list) and the list loop 0x8BAF60(begin, end, view, idx) scale view+0x3FC on the
+// REFLECTION view only (learned from 0x915E90) by `aa ac4 reflsize <factor>` (0 = no size cull, 1 = the game; ini ReflSize, default 1).
+// The game's own value is kept and re-learned whenever the game rewrites it (no save/restore race between worker threads).
+std::atomic<float> reflSize{0.f};   /* REFLSIZE-1 HEADSET: "A was popping, B wasnt" -> default 0 */ std::atomic<uintptr_t> reflView{}; std::atomic<unsigned> reflSizeCalls{};
+float reflSizeGame{-1.f}, reflSizeOurs{-1.f}; SRWLOCK reflSizeLock = SRWLOCK_INIT;
+void refl_size_apply(uintptr_t view) {
+    if (!view || view != reflView.load(std::memory_order_relaxed)) return;
+    float* t = reinterpret_cast<float*>(view + 0x3FC); float cur = 0; if (!read(t, &cur, 4)) return;
+    AcquireSRWLockExclusive(&reflSizeLock);
+    if (cur != reflSizeOurs) reflSizeGame = cur;   // the game wrote a new value (or first time)
+    const float want = reflSizeGame * reflSize.load(std::memory_order_relaxed);
+    if (cur != want) { *t = want; } reflSizeOurs = want;
+    ReleaseSRWLockExclusive(&reflSizeLock); ++reflSizeCalls;
+}
+using ReflJob_t = void(__stdcall*)(uintptr_t view, int idx, uintptr_t list); ReflJob_t reflJobO{};
+void __stdcall refl_job_h(uintptr_t view, int idx, uintptr_t list) { if (view && reflView.load() != view) { reflView = view; BVR_LOG("[ac4 reflsize] reflection view %08X", unsigned(view)); } refl_size_apply(view); reflJobO(view, idx, list); }
+using ListCull_t = void(__stdcall*)(uintptr_t b, uintptr_t e, uintptr_t view, int idx); ListCull_t listCullO{};
+void __stdcall list_cull_h(uintptr_t b, uintptr_t e, uintptr_t view, int idx) { refl_size_apply(view); listCullO(b, e, view, idx); }
+void refl_size_set(float f) { if (!std::isfinite(f)) return; f = std::clamp(f, 0.f, 1.f); reflSize = f; wchar_t t[16]; swprintf_s(t, L"%.2f", f); WritePrivateProfileStringW(L"AC4VR", L"ReflSize", t, settingsPath);
+    BVR_LOG("[ac4 reflsize] factor %.2f (%s) | game threshold %.4f, reflection view %08X, applied %u", f, f >= 1.f ? "the game" : f <= 0.f ? "no size cull in the reflection" : "smaller objects kept", reflSizeGame, unsigned(reflView.load()), reflSizeCalls.load()); }
+bool refl_cull_set(int mode) {   // 0 = the game, 1 = reflection loop off, 2 = both loops off
+    const bool a = cull_site_set(kCullSites[0], mode >= 1), b = cull_site_set(kCullSites[1], mode >= 2);
+    BVR_LOG("[ac4 reflcull] %s (sites %s/%s)", mode == 0 ? "on: the game's culling" : mode == 1 ? "OFF: every object into the water reflection" : "ALL OFF: reflection loop + list loop 0x8BAF60", a ? "ok" : "FAIL", b ? "ok" : "FAIL"); return a && b;
+}
 bool frameIsLeft{}, lastFrameLeft{}, lastUpdateHeld{};
 // AFW (JJ 2026-11-23 "install AFW", port of ACBVR D13): no held frames, the world runs every frame, the eyes alternate L / R and
 // the undrawn eye is rebuilt at Present from this frame's picture + depth (afw.cpp; one present = a whole pair).
@@ -256,10 +311,11 @@ unsigned __fastcall cond_h(void* w) {
       if (!have) { AcquireSRWLockExclusive(&frameLock); bool again = false; for (unsigned i = 0; i < frameWorldCount; ++i) if (frameWorlds[i] == w) again = true;
                    if (!again && frameWorldCount < 8) frameWorlds[frameWorldCount++] = w; ReleaseSRWLockExclusive(&frameLock); } }
     const unsigned run = condO(w) & 0xFF;
-    menu_note(w, run != 0);
+    if (menuSrc.load(std::memory_order_relaxed) && (holdFrame || freezeNow)) ++msrcSkip; else { menu_note(w, run != 0); if (menuSrc.load(std::memory_order_relaxed)) ++msrcUpd; }   // MENUSRC: the game's own answer on update frames only
     if (run) ++gameRunThisFrame; else ++gamePausedThisFrame;
-    const int si = site_index(site, holdFrame && pauseBranches && run && branchesSafe);
-    if (holdFrame && pauseBranches && run) {
+    const bool hf = holdFrame || freezeNow;
+    const int si = site_index(site, hf && pauseBranches && run && branchesSafe);
+    if (hf && pauseBranches && run) {
         if (si >= 0 && si == heldRunIdx.load()) { ++heldRuns; return 1u; }   // HELDRUN: this branch also updates on the held frame
         if (branchesSafe && branch_listed(brName)) { ++heldRuns; if (bs) InterlockedIncrement(reinterpret_cast<volatile LONG*>(&bs->ranHeld)); return 1u; }   // HELDBRANCH
         if (bs && branchesSafe) InterlockedIncrement(reinterpret_cast<volatile LONG*>(&bs->held));
@@ -353,7 +409,8 @@ void __fastcall timer_h(void* self, void* edx) {
     parity_begin(frameIsLeft);
     eyepos_frame_start();
     slot_log("timer start");
-    if (holdFrame) {
+    freezeNow = freezeWorld.load() && holdAllowed.load() && !loadFrame && !engineLoading.load();
+    if (holdFrame || freezeNow) {
         ++timerSkips;
         void* clock = nullptr; read(reinterpret_cast<void*>(va(kClockPtr)), &clock, 4);
         if (clock && zeroStep) reinterpret_cast<SetDelta_t>(va(kClockStep))(clock, nullptr, 0.f, 1);
@@ -394,6 +451,16 @@ vr::StereoPose pose{}; bool poseValid{}; uint32_t generation{};
 // the head's POSITION (orientation and lens untouched; add `aa ac4 lens centred` for a fully identical camera). Same light in both eyes
 // then = a per-eye decision from the eye's position; still different = tied to each eye's own frame. `aa ac4 samecam on|off`, not saved.
 std::atomic<bool> sameCam{false};
+// POSFREEZE (2026-12-03, JJ: near the ground "the ground texture ... moving around just a little bit"; CAMSTEADY: the game camera does not
+// move = not the game). Test switch: the head POSITION is held where it was when switched on (each eye keeps its offset from the head);
+// rotation stays live. Swim gone = head-position timing / tracking noise. `aa ac4 posfreeze on|off` (not saved).
+std::atomic<bool> posFreeze{false}, posFreezeTake{false}; float pfHead[3]{};
+void pos_freeze(vr::StereoPose& s) {
+    if (!posFreeze.load(std::memory_order_relaxed)) return;
+    if (posFreezeTake.exchange(false)) { pfHead[0] = s.head.px; pfHead[1] = s.head.py; pfHead[2] = s.head.pz; }
+    const float dx = pfHead[0] - s.head.px, dy = pfHead[1] - s.head.py, dz = pfHead[2] - s.head.pz;
+    s.head.px += dx; s.head.py += dy; s.head.pz += dz; for (auto& e : s.eyes) { e.px += dx; e.py += dy; e.pz += dz; }
+}
 void same_cam(vr::StereoPose& s) { if (!sameCam.load(std::memory_order_relaxed)) return; for (auto& e : s.eyes) { e.px = s.head.px; e.py = s.head.py; e.pz = s.head.pz; } }
 SRWLOCK poseLock = SRWLOCK_INIT;
 float yawRef{}, posRef[3]{};
@@ -408,6 +475,35 @@ V3 add(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
 V3 mulv(V3 a, float s) { return {a.x * s, a.y * s, a.z * s}; }
 V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
 V3 norm(V3 a) { const float l = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z); return l > 1e-6f ? mulv(a, 1 / l) : V3{0, 1, 0}; }
+// CAMSTEADY (2026-12-03, JJ: Edward's "whole geometry ... very minutely trembling"; MVCHECK: Edward still within 0.1 px while the world
+// behind jumps 1.2-1.9 px every few frames = the GAME camera turning about him - third-person look-at following his idle sway; in VR the game
+// camera is the head's place in the world). One-euro filter (strong at rest, none when it really moves) on the game camera's heading and
+// position used to build the EYES only (the game's own camera, aim and markers keep the raw one). `aa ac4 camsteady <min Hz> [beta]` (0 = off;
+// try 1.0 2), ini CamSteady / CamSteadyBeta. Log "[ac4 camsteady]".
+std::atomic<float> csMin{0.f}, csBeta{2.f}; std::atomic<unsigned> csFrames{}; std::atomic<float> csLastCorrDeg{0.f};
+struct OneEuro { bool init = false; double x = 0, dx = 0; double step(double v, double dt, double minc, double beta, double dcut = 1.0) {
+    if (!init || dt <= 0) { init = true; x = v; dx = 0; return x; }
+    auto a = [&](double fc) { const double tau = 1.0 / (6.2831853 * fc); return 1.0 / (1.0 + tau / dt); };
+    const double d = (v - x) / dt; dx += a(dcut) * (d - dx); const double fc = minc + beta * std::fabs(dx); x += a(fc) * (v - x); return x; } };
+OneEuro csH, csX, csY, csZ; double csHRaw = 0, csHUnw = 0; bool csHave = false; LARGE_INTEGER csLast{}; float csRawLast[16]{}; float csOut[16]{};
+const float* steady_camera(const float* g) {
+    const float mc = csMin.load(std::memory_order_relaxed);
+    if (mc <= 0.f) { csHave = false; csH.init = csX.init = csY.init = csZ.init = false; return g; }
+    if (csHave && !memcmp(g, csRawLast, 64)) return csOut;   // same game camera (held frame / second eye) = same output
+    LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+    const double dt = csHave ? std::clamp(double(now.QuadPart - csLast.QuadPart) / double(fq.QuadPart), 0.0, .25) : 0.0; csLast = now;
+    const double h = std::atan2(g[5], g[4]);
+    if (!csHave) { csHRaw = h; csHUnw = h; } else { double d = h - csHRaw; while (d > 3.14159265) d -= 6.2831853; while (d < -3.14159265) d += 6.2831853; csHUnw += d; csHRaw = h; }
+    const double beta = csBeta.load();
+    const double hf = csH.step(csHUnw, dt, mc, beta);
+    const double px = csX.step(g[12], dt, mc, beta), py = csY.step(g[13], dt, mc, beta), pz = csZ.step(g[14], dt, mc, beta);
+    const float r = float(hf - csHUnw), c = std::cos(r), sn = std::sin(r);
+    memcpy(csOut, g, 64);
+    for (int row = 0; row < 3; ++row) { const float x = g[row * 4], y = g[row * 4 + 1]; csOut[row * 4] = c * x - sn * y; csOut[row * 4 + 1] = sn * x + c * y; }
+    csOut[12] = float(px); csOut[13] = float(py); csOut[14] = float(pz);
+    memcpy(csRawLast, g, 64); csHave = true; ++csFrames; csLastCorrDeg = r * 57.2958f;
+    return csOut;
+}
 // Game camera rows (right / forward / up / position, Z up, metres) + XR eye pose -> eye camera rows, same layout (ACB).
 // STEADYHEAD (2026-11-26, JJ: on desync the camera "floats up into the sky looking down at your body ... it sort of jumps a couple of
 // times"; no mod event in the log then): the level heading was the flattened FORWARD row, which shrinks to noise when the game camera
@@ -470,7 +566,7 @@ bool stereo_active() { return ready && wantNative && !failed && poseValid; }
 // transform + a symmetric fov enclosing the eye's lens into the camera BEFORE the engine rebuilds view, projection and frustum
 // planes from them (ACB camUpdate design). After the rebuild the camera's projection (+0xF0) gets the exact off-centre lens and
 // keeps it for the whole frame (ACB LENSHOLD); the game's transform / fov / projection go back after the Present.
-float gameFov{}; float engineProj[16]{}; bool camWritten{}, viaSetup{};
+float gameFov{}; float engineProj[16]{}; bool camWritten{}, viaSetup{}; float reflMap[4]{1, 0, 1, 0}; bool reflMapOk{};
 struct Turn { float q[4]; float tanH, tanV; };   // eye-local turn (xyzw) + half tangents of the centred lens that encloses the eye
 Turn turn_for(const float a[4]) {
     const float yaw = (a[0] + a[1]) * .5f, pitch = (a[2] + a[3]) * .5f;   // angles: left < 0 < right, down < 0 < up
@@ -515,6 +611,8 @@ Turn frameTurn{}; float frameTanV{}, frameAspect{1}; float frameTh{}, frameTv{};
 // are recorded here and used to build the eyes. Call-site rewrite of 0x413EBD (the copy function itself is shared).
 void* sysCam{}; alignas(16) float sysMatrix[16]{}; float sysFov{}; bool haveSys{};
 std::atomic<bool> menuCullOff{true};   // MENUCULL
+std::atomic<int> cullAimMs{0};   /* 2026-12-05 AIMLIGHT: 400 made lighting/haze/shadows change on every aim press (JJ); INHERIT covers the aim-start jump */ std::atomic<ULONGLONG> cullAimEdge{0}; std::atomic<bool> cullAimLt{false}; std::atomic<unsigned> cullAimSkips{};   /* CULLAIM (2026-12-04, JJ: jump at aim start; cull off test = no jump): the aim camera initialises from the camera object CULLHEAD fills with the head -> no head there for cullAimMs after the LT press */
+std::atomic<bool> cullUnturn{true}; const float* ha_unturn(const float* m, float* tmp);   /* v19 CULLUNTURN (`aa ac4 cullunturn on|off`) */
 std::atomic<bool> cullHead{true}; std::atomic<float> cullScale{1.3f}; std::atomic<unsigned> cullWrites{}, sysWrites{};   // cullScale 1.1 -> 1.3 (2026-11-23, JJ: T-poses "out of the periphery of my right eye"; turned eyes show corners past the 1.1 margin)
 using MatCopy_t = void(__fastcall*)(void* dst, void* edx, const float* src);
 float wide_fov_for(void* cam) {
@@ -548,6 +646,21 @@ std::atomic<bool> sysHeadWritten{false};   // AUDIT R4
 // AUDIT R3/R4 (2026-11-25 audit): kept engine camera pointers are forgotten at every load start (a load can free them; the next write
 // would land in freed heap - SKVR TRAVELSAFE). They are learned again from the game's own next call.
 void forget_cams() { lastCam = nullptr; sysCam = nullptr; haveSys = false; sysHeadWritten = false; BVR_LOG("[ac4 load] camera pointers forgotten (load start)"); }
+// CULLHOLD (2026-12-03, JJ: "a minute amount of wobble" on Edward; A/B head feed (CULLHEAD) on/off: off = "better shadows in his
+// clothing" but the shadows are missing when he looks round = the sun shadow fit uses this camera). The fit re-ran with every small head
+// movement and, through EYEPOS, from the LEFT and RIGHT eye position on alternate frames (6 cm apart). CULLHOLD gives the camera-system
+// write a HELD head orientation, re-taken only when the live head is more than `cullhold <deg>` away (the 1.3 fov margin covers the slack),
+// and with `cullholdpos 1` the head CENTRE instead of the frame's eye position. `aa ac4 cullhold <deg>` (0 = off, ini CullHold),
+// `aa ac4 cullholdpos 0|1` (ini CullHoldPos).
+std::atomic<float> cullHoldDeg{0.f}; std::atomic<int> cullHoldPos{0}; float chQ[4]{0, 0, 0, 1}; bool chHave = false; std::atomic<unsigned> chRetakes{}, chHeld{};
+vr::HeadPose cull_head() {
+    vr::HeadPose h = pose.head; const float deg = cullHoldDeg.load(std::memory_order_relaxed);
+    if (deg <= 0.f) { chHave = false; return h; }
+    const float d = std::fabs(h.qx * chQ[0] + h.qy * chQ[1] + h.qz * chQ[2] + h.qw * chQ[3]);
+    const float ang = 2.f * std::acos(std::clamp(d, 0.f, 1.f)) * 57.2958f;
+    if (!chHave || ang > deg) { chQ[0] = h.qx; chQ[1] = h.qy; chQ[2] = h.qz; chQ[3] = h.qw; chHave = true; ++chRetakes; } else ++chHeld;
+    h.qx = chQ[0]; h.qy = chQ[1]; h.qz = chQ[2]; h.qw = chQ[3]; return h;
+}
 void __fastcall camsys_copy(void* cam, void* edx, const float* m) {
     auto copy = reinterpret_cast<MatCopy_t>(va(kMatCopy));
     ++sysWrites;
@@ -556,14 +669,252 @@ void __fastcall camsys_copy(void* cam, void* edx, const float* m) {
     // MENUCULL (2026-11-25, JJ: pause "resume simulation" line tilts / moves with the head; live `aa ac4 cull off` fixed it - the game
     // swings that line by the camera system's pose, which CULLHEAD fills with the head): no head pose in the camera system while a menu
     // is up (the world is paused). `aa ac4 menucull off` = old.
-    if (cullHead && stereo_active() && sysFov > .1f && sysFov < 3.f && !(menuCullOff.load(std::memory_order_relaxed) && bvr::aa::native::menu_now())) {
-        alignas(16) float head[16]; eye_matrix(m, pose.head, worldScale.load(), head);
-        if (eyePos.load(std::memory_order_relaxed)) { alignas(16) float em[16]; eye_matrix(m, pose.eyes[frameIsLeft ? 0 : 1], worldScale.load(), em); head[12] = em[12]; head[13] = em[13]; head[14] = em[14]; ++eyePosSys; }
+    const bool aimStarting = cullAimMs.load(std::memory_order_relaxed) > 0 && cullAimLt.load(std::memory_order_relaxed) && GetTickCount64() - cullAimEdge.load(std::memory_order_relaxed) < ULONGLONG(cullAimMs.load(std::memory_order_relaxed));
+    if (aimStarting) ++cullAimSkips;
+    if (cullHead && !aimStarting && stereo_active() && sysFov > .1f && sysFov < 3.f && !(menuCullOff.load(std::memory_order_relaxed) && bvr::aa::native::menu_now())) {
+        alignas(16) float mu[16]; const float* mc = cullUnturn.load(std::memory_order_relaxed) ? ha_unturn(m, mu) : m;   /* v19 CULLUNTURN */
+        alignas(16) float head[16]; eye_matrix(mc, cull_head(), worldScale.load(), head);
+        if (eyePos.load(std::memory_order_relaxed) && cullHoldPos.load(std::memory_order_relaxed) == 0) { alignas(16) float em[16]; eye_matrix(mc, pose.eyes[frameIsLeft ? 0 : 1], worldScale.load(), em); head[12] = em[12]; head[13] = em[13]; head[14] = em[14]; ++eyePosSys; }
         const float wide = std::fmax(sysFov, wide_fov_for(cam));
         memcpy(static_cast<char*>(cam) + kCamFov, &wide, 4); ++cullWrites; sysHeadWritten = true;
         copy(cam, edx, head); if (cullProj.load()) widen_stored_projection(cam, wide); return;
     }
     copy(cam, edx, m);
+}
+// HEADSTICK (2026-12-03, JJ: head aim - "keep the target reticle centred and move the camera as we look left and right ... because the
+// character also moves with the camera"; HEADAIM rig: the only live camera-getter caller (0x506017) moved our mark, not the character).
+// While the pistol reticle is up: the head's yaw (relative to the straight-ahead) and its pitch minus the game camera's pitch drive the
+// RIGHT STICK (added to the player's), so the GAME camera - and Edward with it - turns to where the head looks; each frame the game camera's
+// heading change is added to the head's straight-ahead (yawRef), so the view does not turn twice and the camera converges on the gaze
+// (release: the camera stays turned = new forward). The eyes keep a level horizon, so camera pitch never shows. `aa ac4 headstick on|off`
+// (ini HeadStick, default off until JJ's verdict), `headstick gain <g>` (full stick at 1/g rad), `headstick sign <x> <y> <c>` (live sign
+// checks), `headstick dz <0..0.4>` (jump past the game's stick dead zone), `headstick status`.
+std::atomic<bool> headStick{false}; std::atomic<int> hdOn{0}; /* HEADDIRECT: 1 = write the found camera angle(s) instead of the stick */ std::atomic<float> hsGain{2.5f}, hsSignX{1.f}, hsSignY{1.f}, hsSignC{1.f}, hsDz{.24f};
+std::atomic<float> hsYawErr{0.f}, hsPitchErr{0.f}; std::atomic<bool> hsActive{false}; std::atomic<unsigned> hsFrames{}, hsInjected{}; std::atomic<float> hsCompSum{0.f};
+void head_direct_write(); /* HEADDIRECT (defined with the pad route) */ float hsPrevHeading = 0; bool hsHavePrev = false; std::atomic<float> hsTau{.045f}; float hsFy = 0, hsFp = 0; ULONGLONG hsLastMs = 0; bool hsFilt = false;   // Head_Aim_Guide §7: time-based tremor filter
+float wrap_pi(float a) { while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f; return a; }
+// frame start, before the head sample is made relative: compensate the camera's turn, then measure the errors
+void head_stick_pre() {
+    if (!haveGame) { hsHavePrev = false; return; }
+    const float heading = std::atan2(gameMatrix[5], gameMatrix[4]);
+    const bool on = (headStick.load(std::memory_order_relaxed) || hdOn.load(std::memory_order_relaxed)) && stereo_active() && !menuNow.load() && !engineLoading.load() && bvr::ac4::fx::aim_seen(250);
+    if (on && hsHavePrev) { const float d = wrap_pi(heading - hsPrevHeading); if (std::fabs(d) < .5f) { yawRef = wrap_pi(yawRef + hsSignC.load() * d); hsCompSum = hsCompSum.load() + d; } }
+    hsPrevHeading = heading; hsHavePrev = true;
+    if (!on) hsActive = false;
+}
+void head_stick_post(const vr::HeadPose& h) {   // h already relative to the straight-ahead
+    if (!(headStick.load(std::memory_order_relaxed) || hdOn.load(std::memory_order_relaxed)) || !haveGame || !stereo_active() || menuNow.load() || engineLoading.load() || !bvr::ac4::fx::aim_seen(250)) { hsActive = false; hsFilt = false; return; }
+    const float yaw = std::atan2(2 * (h.qx * h.qz + h.qw * h.qy), 1 - 2 * (h.qx * h.qx + h.qy * h.qy));
+    const float pitch = std::asin(std::clamp(2 * (h.qx * h.qw - h.qy * h.qz), -1.f, 1.f));
+    const float gp = std::asin(std::clamp(gameMatrix[6], -1.f, 1.f));
+    const ULONGLONG now = GetTickCount64(); const float dt = std::clamp((now - hsLastMs) / 1000.f, 0.f, .25f); hsLastMs = now;
+    const float ey = yaw, ep = pitch - gp, tau = hsTau.load();
+    if (!hsFilt || tau < .001f) { hsFy = ey; hsFp = ep; hsFilt = true; }
+    else if (dt > 0.f) { const float k = 1.f - std::exp(-dt / tau); hsFy += (ey - hsFy) * k; hsFp += (ep - hsFp) * k; }
+    hsYawErr = hsFy; hsPitchErr = hsFp; hsActive = true; ++hsFrames;
+}
+void head_stick_apply(void* st, DWORD* packet) {
+    if (!hsActive.load(std::memory_order_relaxed) || hdOn.load(std::memory_order_relaxed)) return;
+    int16_t* rx = reinterpret_cast<int16_t*>(static_cast<char*>(st) + 4 + 8); int16_t* ry = rx + 1;
+    const float g = hsGain.load(), dz = hsDz.load();
+    auto shape = [&](float v) { v = std::clamp(v, -1.f, 1.f); const float a = std::fabs(v); if (a < .02f) return 0.f; return (v < 0 ? -1.f : 1.f) * (dz + a * (1.f - dz)); };
+    const float x = shape(-hsSignX.load() * g * hsYawErr.load()), y = shape(hsSignY.load() * g * hsPitchErr.load());
+    if (x == 0.f && y == 0.f) return;
+    const int nx = std::clamp(int(*rx) + int(x * 32767.f), -32768, 32767), ny = std::clamp(int(*ry) + int(y * 32767.f), -32768, 32767);
+    *rx = int16_t(nx); *ry = int16_t(ny);
+    static DWORD bump = 0; *packet += (++bump) << 20;   // a changed stick must look like a new packet
+    ++hsInjected;
+}
+// HEADCAM moved to a RELOADABLE plugin (2026-12-03, JJ: "You need me to close the game every time you see the result of your last fix").
+// ac4vr_headaim.dll in the game folder is copied to %LOCALAPPDATA%\AC4VR\ha\ and loaded; when the game-folder file changes (checked once a
+// second on the game thread) or on `aa ac4 headcam reload`, the plugin is swapped under an exclusive lock. The plugin owns every headcam
+// switch and its state; the host keeps the two unlock-call thunks (0x410108 copy, 0x410661 compute) and the view hook.
+#include "game/ac4/headaim_api.h"
+SRWLOCK haLock = SRWLOCK_INIT; HMODULE haMod = nullptr; HaPlugin haPlug{}; FILETIME haStamp{}; ULONGLONG haCheckMs = 0; unsigned haLoads = 0;
+std::atomic<int> haPadLt{-1}; std::atomic<ULONGLONG> haPadLtMs{0};   // v16 RELTRIG: written by pad_slot_h (the game's own pad reads)
+int ha_pad_lt(unsigned* age) { const int v = haPadLt.load(); if (age) *age = unsigned(std::min<ULONGLONG>(GetTickCount64() - haPadLtMs.load(), 0xFFFFFFFFull)); return v; }
+HaHost haHost{};
+bool ha_head(float* q, float* p) { vr::HeadPose h; AcquireSRWLockShared(&poseLock); h = pose.head; ReleaseSRWLockShared(&poseLock);
+    q[0] = h.qx; q[1] = h.qy; q[2] = h.qz; q[3] = h.qw; p[0] = h.px; p[1] = h.py; p[2] = h.pz; return poseValid; }
+bool ha_aim_seen(unsigned ms) { return bvr::ac4::fx::aim_seen(ms); }
+bool ha_stereo() { return stereo_active(); }
+bool ha_have_game() { return haveGame; }
+bool ha_menu() { return menuNow.load(); }
+bool ha_loading() { return engineLoading.load(); }
+void ha_log(const char* m) { BVR_LOG("%s", m); }
+void ha_path(wchar_t* out, size_t n, bool src) {
+    if (src) { GetModuleFileNameW(nullptr, out, DWORD(n)); wchar_t* sl = wcsrchr(out, L'\\'); if (sl) *(sl + 1) = 0; wcscat_s(out, n, L"ac4vr_headaim.dll"); }
+    else { swprintf_s(out, n, L"%s\\ha", bvr::log::data_dir()); CreateDirectoryW(out, nullptr); } }
+bool ha_load(const char* why) {   // caller holds haLock exclusively (or init)
+    wchar_t src[MAX_PATH], dir[MAX_PATH], dst[MAX_PATH]; ha_path(src, MAX_PATH, true); ha_path(dir, MAX_PATH, false);
+    WIN32_FILE_ATTRIBUTE_DATA fa{}; if (!GetFileAttributesExW(src, GetFileExInfoStandard, &fa)) { BVR_LOG("[ac4 headaim-plugin] %s: ac4vr_headaim.dll not found next to the game", why); return false; }
+    if (haPlug.shutdown) haPlug.shutdown(); haPlug = HaPlugin{}; if (haMod) { FreeLibrary(haMod); haMod = nullptr; }
+    swprintf_s(dst, L"%s\\ha_%u_%llu.dll", dir, ++haLoads, (unsigned long long)GetTickCount64());
+    if (!CopyFileW(src, dst, FALSE)) { BVR_LOG("[ac4 headaim-plugin] %s: copy failed (%lu)", why, GetLastError()); return false; }
+    haStamp = fa.ftLastWriteTime; haMod = LoadLibraryW(dst);
+    auto init = haMod ? reinterpret_cast<HaInit_t>(GetProcAddress(haMod, "ha_init")) : nullptr;
+    HaPlugin pl{}; const bool ok = init && init(&haHost, &pl) && pl.version == HA_VERSION;
+    if (ok) haPlug = pl; else if (haMod) { FreeLibrary(haMod); haMod = nullptr; }
+    BVR_LOG("[ac4 headaim-plugin] %s: load %u %s", why, haLoads, ok ? "OK" : "FAILED (init / version)"); return ok; }
+void ha_check_reload();
+void ha_init_host() {
+    haHost.version = HA_VERSION; haHost.head = ha_head; haHost.aim_seen = ha_aim_seen; haHost.stereo_active = ha_stereo; haHost.have_game = ha_have_game;
+    haHost.menu_now = ha_menu; haHost.engine_loading = ha_loading; haHost.log = ha_log; haHost.game_matrix = gameMatrix; haHost.yaw_ref = &yawRef;
+    haHost.settings = settingsPath; haHost.pad_lt = ha_pad_lt;
+    AcquireSRWLockExclusive(&haLock); ha_load("start"); ReleaseSRWLockExclusive(&haLock);
+    CreateThread(nullptr, 0, [](LPVOID) -> DWORD { for (;;) { Sleep(1000); ha_check_reload(); } }, nullptr, 0, nullptr); }   // own watcher thread (never under the game's camera lock)
+void ha_check_reload() {   // watcher thread, once a second: a newer plugin in the game folder is loaded
+    wchar_t src[MAX_PATH]; ha_path(src, MAX_PATH, true); WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(src, GetFileExInfoStandard, &fa) || CompareFileTime(&fa.ftLastWriteTime, &haStamp) == 0) return;
+    Sleep(200);   // let the copy finish
+    AcquireSRWLockExclusive(&haLock); ha_load("file changed"); ReleaseSRWLockExclusive(&haLock); }
+float haOut[16];
+const float* headcam_view(const float* g) {   // render thread
+    AcquireSRWLockShared(&haLock); const float* r = haPlug.view ? haPlug.view(g) : g; if (r != g) { memcpy(haOut, r, 64); r = haOut; } ReleaseSRWLockShared(&haLock); return r; }
+// v19 CULLUNTURN: the game camera with our head-aim turn taken out (any thread; plugin v2), for the culling writes that add the head again.
+const float* ha_unturn(const float* m, float* tmp) { AcquireSRWLockShared(&haLock); const bool ok = haPlug.unturn && haPlug.unturn(m, tmp); ReleaseSRWLockShared(&haLock); return ok ? tmp : m; }
+uintptr_t hc3Unlock = 0;
+void ha_on_pad(int lt) { AcquireSRWLockShared(&haLock); if (haPlug.on_pad) haPlug.on_pad(lt); ReleaseSRWLockShared(&haLock); }
+void __stdcall hc3_site(float* cs, int site) { AcquireSRWLockShared(&haLock); if (haPlug.on_write) haPlug.on_write(cs, site); ReleaseSRWLockShared(&haLock); }
+__declspec(naked) void hc3_thunk_copy() {
+    __asm {
+        pushad
+        pushfd
+        push 1
+        push esi
+        call hc3_site
+        popfd
+        popad
+        jmp dword ptr [hc3Unlock]
+    }
+}
+__declspec(naked) void hc3_thunk() {
+    __asm {
+        pushad
+        pushfd
+        push 2
+        push esi
+        call hc3_site
+        popfd
+        popad
+        jmp dword ptr [hc3Unlock]
+    }
+}
+bool patch_call(uintptr_t site, void* target);   // defined below
+// HEADAIM (2026-12-02, JJ: "head aiming, so when holding the trigger, the target reticle moves with your head movement, and then that's
+// where it fires"). STATIC (Ghidra): 0x40BD20(this = camera system, out pos +0x10, out target +0x20, out fov +0x34) is the camera system's
+// position / look-at getter; 7 call sites (0x718D09 = the culling job, CULLFRUST's). Census + steer, ACU CROWDVIEW recipe: each other site's
+// rel32 is re-pointed at its own wrapper that counts calls (all / while the pistol reticle is up) and, for sites in the live mask, returns the
+// target turned by the head (target - pos expressed in the head-free camera's axes, rebuilt on the head's axes) while aiming (mode 1) or
+// always (mode 2, test). `aa ac4 headaim 0|1|2`, `aa ac4 headaim mask <hex>`, `aa ac4 headaim status`. Not saved (test rig).
+constexpr uintptr_t kCamGet = 0x40BD20;
+constexpr uintptr_t kCamGetSites[6] = {0x45E954, 0x10DC947, 0x10E5F2F, 0x13AA647, 0x506017, 0x1062202};
+std::atomic<unsigned> haCalls[6]{}, haAimCalls[6]{}, haSteered[6]{}; std::atomic<uintptr_t> haSelf[6]{}; std::atomic<unsigned> haMask{0}; std::atomic<int> haMode{1}; bool haPatched[6]{};
+using CamGet_t = void(__fastcall*)(void* self, void* edx, float* pos, float* tgt, float* fov);
+void head_steer(const float* pos, float* tgt) {
+    if (!haveGame || !stereo_active()) return;
+    alignas(16) float h[16]; eye_matrix(gameMatrix, pose.head, worldScale.load(), h);
+    float g[9], e[9];
+    for (int r = 0; r < 3; ++r) { const float* gr = gameMatrix + r * 4; const float* hr = h + r * 4;
+        const float gl = std::sqrt(gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]), hl = std::sqrt(hr[0] * hr[0] + hr[1] * hr[1] + hr[2] * hr[2]);
+        if (!(gl > 1e-6f && hl > 1e-6f)) return; for (int k = 0; k < 3; ++k) { g[r * 3 + k] = gr[k] / gl; e[r * 3 + k] = hr[k] / hl; } }
+    const float v[3] = {tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2]};
+    float c[3]; for (int r = 0; r < 3; ++r) c[r] = v[0] * g[r * 3] + v[1] * g[r * 3 + 1] + v[2] * g[r * 3 + 2];
+    float o[3]; for (int k = 0; k < 3; ++k) o[k] = pos[k] + c[0] * e[k] + c[1] * e[3 + k] + c[2] * e[6 + k];
+    if (std::isfinite(o[0] + o[1] + o[2])) { tgt[0] = o[0]; tgt[1] = o[1]; tgt[2] = o[2]; }
+}
+template <int K> void __fastcall camget_site(void* self, void* edx, float* pos, float* tgt, float* fov) {
+    reinterpret_cast<CamGet_t>(va(kCamGet))(self, edx, pos, tgt, fov);
+    ++haCalls[K]; haSelf[K].store(uintptr_t(self), std::memory_order_relaxed); const bool aiming = bvr::ac4::fx::aim_seen(250); if (aiming) ++haAimCalls[K];
+    const int mode = haMode.load(std::memory_order_relaxed);
+    if (!pos || !tgt || !(haMask.load(std::memory_order_relaxed) >> K & 1) || !mode || (mode == 1 && !aiming) || bvr::aa::native::menu_now()) return;
+    __try { head_steer(pos, tgt); ++haSteered[K]; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void* const kCamGetThunks[6] = {reinterpret_cast<void*>(&camget_site<0>), reinterpret_cast<void*>(&camget_site<1>), reinterpret_cast<void*>(&camget_site<2>),
+                                reinterpret_cast<void*>(&camget_site<3>), reinterpret_cast<void*>(&camget_site<4>), reinterpret_cast<void*>(&camget_site<5>)};
+void headaim_install() {
+    for (int k = 0; k < 6; ++k) { const uintptr_t site = va(kCamGetSites[k]); int32_t rel = 0; unsigned char op = 0; read(reinterpret_cast<void*>(site), &op, 1); read(reinterpret_cast<void*>(site + 1), &rel, 4);
+        haPatched[k] = op == 0xE8 && site + 5 + rel == va(kCamGet) && patch_call(site, kCamGetThunks[k]);
+        BVR_LOG("[ac4 headaim] camera getter call site %d at %08X: %s", k, unsigned(kCamGetSites[k]), haPatched[k] ? "re-pointed (counting)" : "MISMATCH - left alone"); }
+}
+// FINDCAM (2026-12-03, JJ: stick-driven head aim lags or "stops all of a sudden, like it's moving on a grid" - the game's stick curve).
+// Find the game's own camera angle: `aa ac4 findcam 1` snapshots private read-write memory within +-8 MB of the known camera objects
+// (camera systems seen by the getter, the render camera); JJ turns the camera with the STICK; `findcam 2` keeps every float that changed by
+// exactly the camera's heading change (radians or degrees, either sign, wrapped) - and separately by the pitch change; `findcam 3` after
+// another turn keeps those that match again and logs them. HEADDIRECT: `aa ac4 headdirect yaw <hex addr> <0 rad|1 deg> <sign>` /
+// `pitch ...` / `on|off`: while the reticle is up, each pair adds the head's remaining yaw / pitch error straight into that value (the
+// camera's turn joins the straight-ahead as with HEADSTICK, so the error falls to ~0 the next pair). Cut-out: if 30 deg have been written
+// but the camera turned less than half of that, the writer switches itself off and logs it.
+struct FcRegion { uintptr_t base; size_t size; unsigned char* snap; };
+std::vector<FcRegion> fcRegions; struct FcCand { uintptr_t a; uint8_t kind, axis; int8_t sign; float last; }; std::vector<FcCand> fcCands;
+float fcH = 0, fcP = 0; int fcStep = 0;
+float wrapd(float a, float per) { while (a > per * .5f) a -= per; while (a < -per * .5f) a += per; return a; }
+void fc_free() { for (auto& r : fcRegions) if (r.snap) VirtualFree(r.snap, 0, MEM_RELEASE); fcRegions.clear(); }
+void fc_add_window(uintptr_t center) {
+    if (!center) return; const uintptr_t lo = center > (8u << 20) ? center - (8u << 20) : 0x10000, hi = center + (8u << 20);
+    for (uintptr_t a = lo & ~uintptr_t(0xFFF); a < hi;) { MEMORY_BASIC_INFORMATION mi{}; if (!VirtualQuery(reinterpret_cast<void*>(a), &mi, sizeof mi)) break;
+        const uintptr_t rb = uintptr_t(mi.BaseAddress), re = rb + mi.RegionSize; const uintptr_t b0 = std::max(rb, lo), b1 = std::min(re, hi);
+        const bool ok = mi.State == MEM_COMMIT && mi.Type == MEM_PRIVATE && mi.Protect == PAGE_READWRITE && b1 > b0;
+        if (ok) { bool dup = false; for (auto& r : fcRegions) if (b0 < r.base + r.size && r.base < b1) { dup = true; break; }
+            if (!dup) fcRegions.push_back({b0, b1 - b0, nullptr}); }
+        if (re <= rb) break; a = re; }
+}
+float game_heading() { return std::atan2(gameMatrix[5], gameMatrix[4]); }
+float game_pitch() { return std::asin(std::clamp(gameMatrix[6], -1.f, 1.f)); }
+bool fc_copy(void* dst, const void* src, size_t n) { __try { memcpy(dst, src, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+void fc_scan_region(const FcRegion& r, float dh, float dp) {
+    const float* old = reinterpret_cast<const float*>(r.snap); const size_t n = r.size / 4;
+    std::vector<float> cur(n); if (!fc_copy(cur.data(), reinterpret_cast<const void*>(r.base), n * 4)) return;
+    for (size_t i = 0; i < n; ++i) { const float v1 = old[i], v2 = cur[i]; if (!(std::fabs(v1) < 1e5f) || !(std::fabs(v2) < 1e5f) || v1 == v2) continue;
+        for (int axis = 0; axis < 2; ++axis) { const float d = axis ? dp : dh; if (std::fabs(d) < (axis ? .08f : .15f)) continue;
+            const float dr = wrapd(v2 - v1, 6.2831853f), dd = wrapd(v2 - v1, 360.f);
+            for (int sg = -1; sg <= 1; sg += 2) {
+                if (std::fabs(dr - sg * d) < .02f + .03f * std::fabs(d)) fcCands.push_back({r.base + i * 4, 0, uint8_t(axis), int8_t(sg), v2});
+                if (std::fabs(dd - sg * d * 57.2958f) < 1.5f + .03f * std::fabs(d * 57.2958f)) fcCands.push_back({r.base + i * 4, 1, uint8_t(axis), int8_t(sg), v2}); } } }
+}
+void findcam(int step) {
+    if (step == 1) { fc_free(); fcCands.clear();
+        for (int k = 0; k < 6; ++k) fc_add_window(haSelf[k].load()); fc_add_window(uintptr_t(sysCam)); fc_add_window(uintptr_t(lastCam.load()));
+        size_t total = 0; for (auto& r : fcRegions) { r.snap = static_cast<unsigned char*>(VirtualAlloc(nullptr, r.size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (r.snap && fc_copy(r.snap, reinterpret_cast<const void*>(r.base), r.size)) total += r.size; else if (r.snap) { VirtualFree(r.snap, 0, MEM_RELEASE); r.snap = nullptr; } }
+        fcH = game_heading(); fcP = game_pitch(); fcStep = 1;
+        BVR_LOG("[ac4 findcam] 1: %zu regions, %.1f MB snapshot | camera heading %.2f deg pitch %.2f deg - now turn the camera with the STICK, then `findcam 2`", fcRegions.size(), total / 1048576.0, fcH * 57.2958f, fcP * 57.2958f); return; }
+    const float h = game_heading(), p = game_pitch(), dh = wrapd(h - fcH, 6.2831853f), dp = p - fcP;
+    if (step == 2 && fcStep == 1) {
+        for (auto& r : fcRegions) if (r.snap) fc_scan_region(r, dh, dp);
+        fc_free(); fcH = h; fcP = p; fcStep = 2;
+        BVR_LOG("[ac4 findcam] 2: turn %.1f deg heading, %.1f deg pitch -> %zu candidates - turn again (another amount), then `findcam 3`", dh * 57.2958f, dp * 57.2958f, fcCands.size()); return; }
+    if (step == 3 && fcStep >= 2) {
+        std::vector<FcCand> keep;
+        for (auto& c : fcCands) { float v2 = 0; if (!fc_copy(&v2, reinterpret_cast<const void*>(c.a), 4)) continue;
+            const float d = c.axis ? dp : dh; if (std::fabs(d) < (c.axis ? .08f : .15f)) { keep.push_back(c); continue; }   // this axis did not move this time: kept, untested
+            const float diff = c.kind ? wrapd(v2 - c.last, 360.f) : wrapd(v2 - c.last, 6.2831853f), want = c.sign * d * (c.kind ? 57.2958f : 1.f);
+            if (std::fabs(diff - want) < (c.kind ? 1.5f + .03f * std::fabs(want) : .02f + .03f * std::fabs(want))) { c.last = v2; keep.push_back(c); } }
+        fcCands.swap(keep); fcH = h; fcP = p; fcStep = 3;
+        BVR_LOG("[ac4 findcam] 3: turn %.1f deg heading, %.1f deg pitch -> %zu candidates left:", dh * 57.2958f, dp * 57.2958f, fcCands.size());
+        const uintptr_t objs[8] = {haSelf[0].load(), haSelf[1].load(), haSelf[2].load(), haSelf[3].load(), haSelf[4].load(), haSelf[5].load(), uintptr_t(sysCam), uintptr_t(lastCam.load())};
+        for (size_t i = 0; i < fcCands.size() && i < 40; ++i) { const auto& c = fcCands[i];
+            uintptr_t nearest = 0; long long best = LLONG_MAX;
+            for (uintptr_t o : objs) if (o) { const long long dd = (long long)c.a - (long long)o; if (std::llabs(dd) < std::llabs(best)) { best = dd; nearest = o; } }
+            BVR_LOG("[ac4 findcam]   %08X %s %s sign %+d value %.4f | %+lld bytes from object %08X", unsigned(c.a), c.axis ? "PITCH" : "YAW", c.kind ? "deg" : "rad", int(c.sign), c.last, best, unsigned(nearest)); }
+        return; }
+    BVR_LOG("[ac4 findcam] step %d out of order (at step %d) - start with `findcam 1`", step, fcStep);
+}
+struct HdAxis { uintptr_t a = 0; int kind = 0; float sign = 1; std::atomic<float> written{0}, moved{0}; };
+HdAxis hdYaw, hdPitch; std::atomic<unsigned> hdWrites{}, hdCuts{}; float hdPrevH = 0, hdPrevP = 0; bool hdHavePrev = false;
+bool hd_add(uintptr_t a, float add) { __try { float* v = reinterpret_cast<float*>(a); *v = *v + add; return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; } }
+void head_direct_write() {   // render thread, once per pair after head_stick_post
+    if (!hdOn.load(std::memory_order_relaxed) || !hsActive.load()) { hdHavePrev = false; return; }
+    const float h = game_heading(), p = game_pitch();
+    if (hdHavePrev) { hdYaw.moved = hdYaw.moved.load() + std::fabs(wrapd(h - hdPrevH, 6.2831853f)); hdPitch.moved = hdPitch.moved.load() + std::fabs(p - hdPrevP); }
+    hdPrevH = h; hdPrevP = p; hdHavePrev = true;
+    auto write = [&](HdAxis& ax, float err) {
+        if (!ax.a || !(std::fabs(err) < 1.2f) || std::fabs(err) < 1e-4f) return;
+        if (ax.written.load() > .52f && ax.moved.load() < .5f * ax.written.load()) { hdOn = 0; ++hdCuts; BVR_LOG("[ac4 headdirect] CUT-OUT: wrote %.1f deg into %08X but the camera turned only %.1f deg - off", ax.written.load() * 57.2958f, unsigned(ax.a), ax.moved.load() * 57.2958f); return; }
+        if (hd_add(ax.a, ax.sign * err * (ax.kind ? 57.2958f : 1.f))) { ax.written = ax.written.load() + std::fabs(err); ++hdWrites; }
+        else { hdOn = 0; BVR_LOG("[ac4 headdirect] address %08X not writable - off", unsigned(ax.a)); }
+    };
+    write(hdYaw, hsYawErr.load()); write(hdPitch, hsPitchErr.load());
 }
 // CULLFRUST (JJ 2026-11-21: "characters are in t-poses at the left and right. same issue as brotherhood"): the job that
 // decides who is animated rebuilds its frustum from the camera SYSTEM's own position / target / fov (0x40BD20 -> look-at
@@ -584,7 +935,8 @@ void* __fastcall cullfrust(void* cam, void* edx, void* out, const float* m, floa
     struct Flag { Flag() { inCullPrep = true; } ~Flag() { inCullPrep = false; } } flag;
     RectSwap rs(cam);
     if (!cullFrust || !stereo_active() || !m || !(fov > .1f && fov < 3.f)) { ++cullFrustOther; return orig(cam, edx, out, m, fov); }
-    alignas(16) float hm[16]; eye_matrix(m, pose.head, worldScale.load(), hm);
+    alignas(16) float mu[16]; const float* mc = cullUnturn.load(std::memory_order_relaxed) ? ha_unturn(m, mu) : m;   /* v19 CULLUNTURN: no double head turn (T-pose / shadows) */
+    alignas(16) float hm[16]; eye_matrix(mc, pose.head, worldScale.load(), hm);
     const float wide = std::fmax(fov, wide_fov_for(cam));
     const unsigned n = ++cullFrusts;
     if (n <= 2) BVR_LOG("[ac4 cull] entity frustum: fov %.3f -> %.3f, fwd %.2f %.2f %.2f -> head %.2f %.2f %.2f", fov, wide, m[4], m[5], m[6], hm[4], hm[5], hm[6]);
@@ -618,6 +970,13 @@ using UiMat_t = void*(__fastcall*)(void* self, void* edx, void* out); UiMat_t ui
 // MENUTALL (2026-11-25, JJ: the map in "a squarer container. Without it cutting off the bottom ... expand its window, not crop it"): in
 // menus (MENUSHEET) the HUD box keeps the eye's WIDTH and gets taller - aspect menuTall (16:9 = as before) - centred in the eye picture,
 // and the runtime's menu panel takes the same shape. `aa ac4 menuaspect <w/h>` (1.778 = old, 1.333 = 4:3, 1 = square), ini MenuAspect x1000.
+// MENUSRC (2026-12-03, JJ: tutorial banner - "the game pauses ... I can hear the sound effect. But the visuals pause and it waits a few
+// seconds"; map opens split ~1 s; "band-aids ... whack-a-mole. So how can we fix this properly?"). Warnings_and_Fixes_to_Framework.pdf
+// §4 "engine first" + "stillness tests read the GAME's state, never what the mod changed": the world's own run/pause answer (cond_h,
+// before our override) was dropped in v8 because it read "paused" in gameplay every other frame - our HELD frames (timer skipped, zero
+// step) make the game itself answer "paused". Mode 1/2 records it on UPDATE frames only: 1 = text rule OR world paused (2 update frames),
+// 2 = world paused only. `aa ac4 menusrc 0|1|2` (ini MenuSrc, default 0 = text rule). PAUSEHOLDMS: how long world-less frames show the
+// last 3D picture before a menu has settled (was a fixed 3000 ms = the banner's "few seconds"): `aa ac4 pauseholdms <ms>` (ini PauseHoldMs).
 std::atomic<unsigned> menuTextThr{30}, mapPanelThr{15}; std::atomic<bool> mapNow{false};   // MAPSHAPE v2: mapPanelThr = map terrain draws (ps B44DE891) per frame
 std::atomic<float> menuTall{1.333f};   /* 2026-11-25: square stretched the map (the game lays out no narrower than 4:3) */   /* 2026-11-25: 4:3 stretched the pause card (its own 16:9 lens) - default 16:9 */ std::atomic<unsigned> menuTallSwaps{};
 void* __fastcall uiMat_h(void* self, void* edx, void* out) {
@@ -752,6 +1111,8 @@ void* __cdecl uiProj2_c(float* out, float nearZ, float farZ, float fov, float as
 // `aa ac4 anchors` lists the last frame's anchors (world point, layer NDC, caller).
 using Project_t = unsigned char(__cdecl*)(const float* vp, const float* world, float* out); Project_t projectO{};
 struct Anchor { float w[3], ndc[3]; uintptr_t ret; unsigned char on; int which; unsigned frame; };
+std::atomic<bool> mkNewest{true};   // MKNEWEST (see marker_anchors)
+std::atomic<float> lastJx{0.f}, lastJy{0.f}; unsigned lastJw = 0, lastJh = 0;   // TAGJIT: this eye frame's DLSS nudge (picture pixels)
 Anchor anchors[256]{};   /* 2026-11-25: was 64 - a crowd can wrap the ring within one frame */ std::atomic<unsigned> anchorN{}, anchorCalls{}, projectCalls{}; SRWLOCK anchorLock = SRWLOCK_INIT;
 unsigned char __cdecl project_h(const float* vp, const float* world, float* out) {
     const unsigned char r = projectO(vp, world, out); ++projectCalls;
@@ -841,9 +1202,11 @@ void begin_frame_camera(void* cam, bool setup) {
                 yawRef = std::atan2(2 * (s.head.qx * s.head.qz + s.head.qw * s.head.qy), 1 - 2 * (s.head.qx * s.head.qx + s.head.qy * s.head.qy));
                 posRef[0] = s.head.px; posRef[1] = s.head.py; posRef[2] = s.head.pz;
             }
+            head_stick_pre();   // HEADSTICK: the camera's turn joins the straight-ahead
             relative(s.head); relative(s.eyes[0]); relative(s.eyes[1]);
+            head_stick_post(s.head); head_direct_write();   // HEADSTICK / HEADDIRECT
             offset_pose(s.head); offset_pose(s.eyes[0]); offset_pose(s.eyes[1]);   // CAMOFFSET
-            same_cam(s);
+            same_cam(s); pos_freeze(s);
             AcquireSRWLockExclusive(&poseLock); pose = s; ReleaseSRWLockExclusive(&poseLock); generation = s.generation;
         }
     }
@@ -863,7 +1226,7 @@ void begin_frame_camera(void* cam, bool setup) {
     if (lm == 1 && menuLens.load(std::memory_order_relaxed) && menuNow.load(std::memory_order_relaxed)) { lm = 2; ++menuLensFrames; }   // MENULENS
     frameLens = lm;
     frameTurn = turn_for(pose.angles[ce]); frameAspect = frame_aspect(cam);
-    eye_matrix(gameMatrix, lm == 2 ? turned_pose(pose.eyes[ce], frameTurn) : pose.eyes[ce], worldScale.load() * (menuNow.load() ? menu_world_now() : 1.f), eyeCam);   // MENUWORLD
+    eye_matrix(menuNow.load() ? gameMatrix : headcam_view(steady_camera(gameMatrix)), lm == 2 ? turned_pose(pose.eyes[ce], frameTurn) : pose.eyes[ce], worldScale.load() * (menuNow.load() ? menu_world_now() : 1.f), eyeCam);   // MENUWORLD + CAMSTEADY
     havePatch = eyeApply.load();
     if (havePatch && setup) {
         const float* a = pose.angles[ce];
@@ -999,6 +1362,39 @@ bool revproj_patch(void* data, unsigned bytes) {
     if (rpPatched.fetch_add(1) < 4) BVR_LOG("[ac4 revproj] eye %d: params %.4f %.4f -> %.4f %.4f, offset %.4f %.4f (mode %d)", eyeNow < 0 ? 0 : 1, p[0], p[1], o[0], o[1], o[4], o[5], m);
     return true;
 }
+// MOONSRC (2026-11-27, JJ: moon light shafts "slide around with head movement", never fuse; MOONHUNT sim): the screen-space light
+// shafts (mask ps 09D41225 / 25EB1198 / 6F637891, radial blur + composite D5CE5961 / CF5C0EA6) start from g_SourcePosition ($Globals
+// byte 2064, uv of the moon) which the engine projects through its CENTRED enclosure lens: GPU read-back 0.5161 0.5331 in BOTH eyes
+// (sim), = the moon direction's tangents x the enclosure (0.0443 * 0.727 + 0.5 ...). Same direction through THIS eye's exact lens:
+// t = (ndc_c + E20) / E00, ndc_e = P00 t - P20 (RH, both projections the same convention), per axis. Fingerprint: byte 2048 =
+// g_InvScreenSizeAndAspectRatio (1/w, 1/h, aspect, 1 of the render size) and 2072..2079 == 0; uploads later in the same eye frame
+// carrying the engine's value bit-for-bit get the same fix (the blur pass has no screen-size row). `aa ac4 moonsrc 0|1|2`
+// (off | exact lens | centre term with the other sign, for A/B), ini MoonSrc, default 1.
+std::atomic<int> moonSrc{1}; std::atomic<unsigned> msPatched{}, msSame{};
+float msEngine[2]{}, msFixed[2]{}; unsigned msGen{~0u}; int msEye{};
+bool moonsrc_patch(void* data, unsigned bytes) {
+    const int m = moonSrc.load(std::memory_order_relaxed);
+    if (!m || frameLens.load(std::memory_order_relaxed) != 1 || !eyeNow || !havePatch || bytes < 2080 || engineProj[0] == 0 || engineProj[5] == 0 || exactRH.v[0][0] == 0) return false;
+    char* b = static_cast<char*>(data);
+    float s[4]; wc_read(s, b + 2064, 16);
+    if (s[2] != 0.f || s[3] != 0.f || !std::isfinite(s[0] + s[1])) return false;
+    const bool sameFrame = msGen == generation && msEye == eyeNow;
+    if (sameFrame && s[0] == msEngine[0] && s[1] == msEngine[1]) { memcpy(b + 2064, msFixed, 8); ++msSame; return true; }
+    float q[4]; wc_read(q, b + 2048, 16);
+    unsigned w{}, h{}; if (!render_dims(w, h) || !w || !h) return false;
+    if (q[3] != 1.f || std::fabs(q[0] * float(w) - 1.f) > .02f || std::fabs(q[1] * float(h) - 1.f) > .02f) return false;
+    const float g = m == 2 ? -1.f : 1.f;
+    const float ncx = 2.f * s[0] - 1.f, ncy = 1.f - 2.f * s[1];
+    const float tx = (ncx + engineProj[8]) / engineProj[0], ty = (ncy + engineProj[9]) / engineProj[5];
+    const float nex = exactRH.v[0][0] * tx - g * exactRH.v[2][0], ney = exactRH.v[1][1] * ty - g * exactRH.v[2][1];
+    const float o[2] = {(nex + 1.f) * .5f, (1.f - ney) * .5f};
+    if (!std::isfinite(o[0] + o[1])) return false;
+    memcpy(b + 2064, o, 8);
+    msGen = generation; msEye = eyeNow; msEngine[0] = s[0]; msEngine[1] = s[1]; msFixed[0] = o[0]; msFixed[1] = o[1];
+    if (msPatched.fetch_add(1) < 6) BVR_LOG("[ac4 moonsrc] eye %d: source %.4f %.4f -> %.4f %.4f (mode %d; E00 %.4f E11 %.4f P00 %.4f P11 %.4f P20 %.4f P21 %.4f)",
+        eyeNow < 0 ? 0 : 1, s[0], s[1], o[0], o[1], m, engineProj[0], engineProj[5], exactRH.v[0][0], exactRH.v[1][1], exactRH.v[2][0], exactRH.v[2][1]);
+    return true;
+}
 // EYEDIR (2026-11-24, JJ: a ground layer "sort of changes as the camera angle changes, maybe it's a parallax normal" - in BOTH
 // lens modes). 52 game shaders read g_EyeDirection ($Globals c39, byte 624: the camera's AIM) instead of each pixel's own direction,
 // so a pure head turn changes how those surfaces look (AKN SUITGLOSS3, VR_ESSENTIALS §3). Mode 1: every constant upload whose c39
@@ -1078,6 +1474,56 @@ bool eyepos_cb(void* data, unsigned bytes) {
     if (near_eye(224)) memcpy(b + 224, e, 12);
     ++epcPatched; return true;
 }
+// REFLCAM (2026-12-02, JJ: "water reflections are still not at the right depth"). LIVE probe 22:48 (cbprobe EEA1CCC7, re/
+// ac4vr_2026-12-02_reflprobe): the planar reflection's per-draw g_WorldViewProj (c41-c44, byte 656; same offset in all 8 reflection
+// vertex shaders) is built from a camera at the OTHER eye's mirrored position (null vector of the x/y/w rows through g_World c49-51
+// = 6-8 cm from this eye's mirror point, ~1.5 cm from the other eye's), while c16 (g_EyeWorldPosition_Resolve) is this eye's = the
+// reflection's eyes are swapped -> wrong depth. Fix at upload: every $Globals upload with the water clip plane (g_ClipPlane c18,
+// byte 288 = (0,0,+-1,w)) in an eye frame: recover the camera C used, and move it to this eye's mirror point (mode 1) or halfway
+// (mode 2) by a translation inside WVP: M' = M * T(u), u = L^-1 (C_used - C_want) (L = g_World 3x3). Mode 0 measures only.
+// `aa ac4 reflcam 0|1|2` (ini ReflCam, default 1). Log "[ac4 reflcam]": mean offset C_used -> this eye's mirror point per eye.
+std::atomic<int> reflCam{1}; std::atomic<unsigned> rcSeen{}, rcPatched{}, rcFar{}, rcBad{}; std::atomic<unsigned> rcN[2]{}; std::atomic<int> rcSumMm[2]{};
+bool reflcam_patch(void* data, unsigned bytes) {
+    if (!eyeNow || !havePatch || bytes < 848) return false;
+    char* b = static_cast<char*>(data); float cp[4]; wc_read(cp, b + 288, 16);
+    if (!(std::fabs(cp[0]) < 1e-3f && std::fabs(cp[1]) < 1e-3f && std::fabs(std::fabs(cp[2]) - 1.f) < 1e-3f)) return false;
+    ++rcSeen;
+    alignas(16) float m[16], w[12]; wc_read(m, b + 656, 64); wc_read(w, b + 784, 48);
+    const float a = w[0], bb = w[1], c = w[2], d = w[4], e = w[5], f = w[6], g = w[8], h = w[9], i = w[10];
+    const float det = a * (e * i - f * h) - bb * (d * i - f * g) + c * (d * h - e * g);
+    if (!std::isfinite(det) || std::fabs(det) < 1e-4f || std::fabs(det) > 1e4f) { ++rcBad; return false; }
+    // camera in object space: null vector of rows x (0), y (1), w (3) of M
+    const float* r0 = m; const float* r1 = m + 4; const float* r3 = m + 12;
+    auto det3 = [&](int c0, int c1, int c2) { return r0[c0] * (r1[c1] * r3[c2] - r1[c2] * r3[c1]) - r0[c1] * (r1[c0] * r3[c2] - r1[c2] * r3[c0]) + r0[c2] * (r1[c0] * r3[c1] - r1[c1] * r3[c0]); };
+    double n4[4] = {det3(1, 2, 3), -det3(0, 2, 3), det3(0, 1, 3), -det3(0, 1, 2)};
+    if (!std::isfinite(n4[3]) || std::fabs(n4[3]) < 1e-12) { ++rcBad; return false; }
+    const double o[3] = {n4[0] / n4[3], n4[1] / n4[3], n4[2] / n4[3]};
+    const double cu[3] = {w[0] * o[0] + w[1] * o[1] + w[2] * o[2] + w[3], w[4] * o[0] + w[5] * o[1] + w[6] * o[2] + w[7], w[8] * o[0] + w[9] * o[1] + w[10] * o[2] + w[11]};
+    // REFLCAM v2 (LIVE 23:24: v1 measured 0.0 cm and moved nothing - the reflection pass is uploaded BEFORE this frame's SetCamera,
+    // so eyeCam still held the previous (other) eye, the same one the engine used; cbprobe after v1: still 6 cm off c16). Target = the
+    // eye position the draw itself carries (c16, byte 256, g_EyeWorldPosition_Resolve: equals the main draws' eye in the same frame),
+    // when it lies within 0.5 m of the head. Mode 3 = v1 (eyeCam).
+    const int mode0 = reflCam.load(std::memory_order_relaxed);
+    float c16[3]; wc_read(c16, b + 256, 12);
+    const float* ep = c16;
+    { const float* h = eyeCam + 12; const float dx = c16[0] - h[0], dy = c16[1] - h[1], dz = c16[2] - h[2];
+      if (mode0 == 3 || !std::isfinite(dx + dy + dz) || dx * dx + dy * dy + dz * dz > .25f) { if (mode0 != 3) { ++rcBad; return false; } ep = h; } }
+    const double hgt = -cp[3] / cp[2];
+    double want[3] = {ep[0], ep[1], 2.0 * hgt - ep[2]};
+    double dl[3] = {cu[0] - want[0], cu[1] - want[1], cu[2] - want[2]};
+    const double dist = std::sqrt(dl[0] * dl[0] + dl[1] * dl[1] + dl[2] * dl[2]);
+    if (!std::isfinite(dist) || dist > .5) { ++rcFar; return false; }
+    { const int k = eyeNow < 0 ? 0 : 1; ++rcN[k]; rcSumMm[k] += int(dist * 1000.0); }
+    const int mode = mode0; if (mode == 0) return false;
+    if (mode == 2) for (double& v : dl) v *= .5;
+    // u = L^-1 dl (object-space translation)
+    const double u[3] = {((e * i - f * h) * dl[0] + (c * h - bb * i) * dl[1] + (bb * f - c * e) * dl[2]) / det,
+                         ((f * g - d * i) * dl[0] + (a * i - c * g) * dl[1] + (c * d - a * f) * dl[2]) / det,
+                         ((d * h - e * g) * dl[0] + (bb * g - a * h) * dl[1] + (a * e - bb * d) * dl[2]) / det};
+    for (int r = 0; r < 4; ++r) { const float t = float(m[r * 4 + 3] + m[r * 4] * u[0] + m[r * 4 + 1] * u[1] + m[r * 4 + 2] * u[2]); memcpy(b + 656 + 16 * r + 12, &t, 4); }
+    if (rcPatched.fetch_add(1) < 3) BVR_LOG("[ac4 reflcam] eye %d: reflection camera %.3f %.3f %.3f -> %.3f %.3f %.3f (moved %.1f cm, mode %d)", eyeNow, cu[0], cu[1], cu[2], cu[0] - dl[0], cu[1] - dl[1], cu[2] - dl[2], dist * 100.0, mode);
+    return true;
+}
 // CBSKIP (2026-11-26 PERF4 profile, sim: wc_read 4.3 % + eyerays 2.2 % + eyedir 2.2 % of the render thread = every one of ~460 000
 // uploads/s read and rejected). Per constant buffer: once it has failed 32 checks without ever being patched, it is checked only
 // 1 time in 64 (so a buffer that starts carrying patchable data is picked up within a fraction of a second); a buffer that was
@@ -1099,7 +1545,7 @@ bool cb_patch_all(ID3D11Resource* r, void* d, unsigned n) {
     if (s && !s->hits.load(std::memory_order_relaxed)) { const uint32_t f = s->fails.load(std::memory_order_relaxed);
         if (f >= 32 && ((f - 32) & 63) != 0) { s->fails.store(f + 1, std::memory_order_relaxed); ++cbSkipped; return false; } }
     ++cbChecked;
-    const bool a = eyedir_patch(d, n), p = eyepos_cb(d, n), rp = revproj_patch(d, n); const bool any = eyerays_patch(r, d, n) || a || p || rp;
+    const bool a = eyedir_patch(d, n), p = eyepos_cb(d, n), rp = revproj_patch(d, n), ms = moonsrc_patch(d, n), rc = reflcam_patch(d, n); const bool any = eyerays_patch(r, d, n) || a || p || rp || ms || rc;
     if (s) { if (any) s->hits.store(1, std::memory_order_relaxed); else s->fails.fetch_add(1, std::memory_order_relaxed); }
     return any;
 }
@@ -1125,8 +1571,17 @@ void finish_frame_camera(void* cam) {
     M p{}; memcpy(&p, engineProj, 64); M lh = p; for (int j = 0; j < 4; ++j) lh.v[2][j] = -p.v[2][j];
     M ex = math::projection(lh, a);
     unsigned w{}, h{}; render_dims(w, h); float jx = 0, jy = 0;
-    if (w && h && dlss::jitter(generation, w, h, jx, jy)) { ex.v[2][0] += 2 * jx / float(w); ex.v[2][1] -= 2 * jy / float(h); }
+    if (w && h && dlss::jitter(generation, w, h, jx, jy)) {
+        if (::bvr::ac4::fx::tag_jitter_hold()) { jx = jy = 0; }   // TAGJIT mode 2: no DLSS nudge while the tag glow is drawn (DLSS is told 0 too: c.jitterX below)
+        ex.v[2][0] += 2 * jx / float(w); ex.v[2][1] -= 2 * jy / float(h);
+    }
+    lastJx.store(jx, std::memory_order_relaxed); lastJy.store(jy, std::memory_order_relaxed); lastJw = w; lastJh = h;   // TAGJIT mode 1 reads these
     exactRH = ex; for (int j = 0; j < 4; ++j) exactRH.v[2][j] = -ex.v[2][j];
+    // REFLLENS (2026-12-01): the planar water reflection is drawn through the engine's CENTRED lens (engineProj) while the eye uses the
+    // exact off-centre one; for RH projections ndc = -P00 x/z - P20, so ndc_exact = (Pe00/Pc00) ndc_centred - Pe20 (y likewise).
+    if (std::fabs(engineProj[0]) > 1e-4f && std::fabs(engineProj[5]) > 1e-4f) {
+        reflMap[0] = exactRH.v[0][0] / engineProj[0]; reflMap[1] = -exactRH.v[2][0]; reflMap[2] = exactRH.v[1][1] / engineProj[5]; reflMap[3] = -exactRH.v[2][1];
+        if (centredLens.load() || frameLens.load() >= 2) { reflMap[0] = reflMap[2] = 1.f; reflMap[1] = reflMap[3] = 0.f; } reflMapOk = true; }
     if (frameLens.load() == 2) {   // TURNEDEYE: the engine's centred lens IS the picture; tell the runtime the turn + rendered angles
         const float tv = 1.f / std::fmax(engineProj[5], 1e-4f), th = 1.f / std::fmax(engineProj[0], 1e-4f);
         frameTh = th; frameTv = tv;
@@ -1374,9 +1829,10 @@ void frame_edge() {
         if ((gCount > 0) != gKnown.exchange(gCount > 0)) BVR_LOG("[ac4 menu] TITLEFLAT: gameplay world %s", gCount ? "known - 3D" : "none (title / front end) - flat screen");
         char why[200]{}; { int o = sprintf_s(why, "gameplay worlds %u:", gCount); for (unsigned j = 0; j < gCount && o > 0 && o < 150; ++j) o += sprintf_s(why + o, sizeof why - o, " %p", gWorlds[j]);
             for (unsigned i = 0; i < mCount && o > 0 && o < 180; ++i) o += sprintf_s(why + o, sizeof why - o, " | %p%s%s", mWorld[i], mRan[i] ? " ran" : "", mPaused[i] ? " paused" : ""); }
-        mCount = 0; ReleaseSRWLockExclusive(&menuLock);
+        const unsigned mCountWas = mCount; mCount = 0; ReleaseSRWLockExclusive(&menuLock);
         const bool pausedNow = gPaused || (menuNow && !gRan);
-        if (ran || pausedNow) { if (!pausedNow) { ++runFrames; pausedFrames = 0; } else { ++pausedFrames; runFrames = 0; } }
+        const bool noted = !menuSrc.load() || mCountWas > 0;   // MENUSRC: a held frame recorded nothing - it does not count either way
+        if (noted && (ran || pausedNow)) { if (!pausedNow) { ++runFrames; pausedFrames = 0; } else { ++pausedFrames; runFrames = 0; } }
         // MENUTEXT (2026-11-25, JJ: the map was taken for gameplay - split HUD, camera up - and gameplay for a menu after the pause:
         // miniature + level): the world rule failed both ways (the map runs the world; resume was seen 5-29 s late). Per present: the
         // menu's text draws (census: gameplay ~2, pause ~44, map ~84 per frame). Menu after 2 presents >= the threshold, gameplay after
@@ -1411,18 +1867,20 @@ void frame_edge() {
         const bool recentLoad = GetTickCount64() - loadedAt.load() < 3000;   // v8: 3 s (was 6; JJ: brief pause split right after a load)
         // v3 (2026-11-25, JJ: after leaving the map "miniature and horizon level" - diag 01:24:36: text 2/frame but menu 1 map 1: the MINIMAP draws
         // the map terrain shader 4-7 times a frame and kept the map flag, which kept the menu): menu by text only; the map flag only sets the shape.
-        const bool menu = thr == 0 ? worldMenu : (loadEnds.load() > 0 && !engineLoading.load() && (menuNow.load() ? (textLo < 6 || mLo < 6) : (!recentLoad && (textHi >= 1 || tHi >= 3))));   /* v8: world-pause opener removed - 01:55 the watched world read paused in gameplay = menu toggled every frame (one eye level) */
+        const int msrc = menuSrc.load();
+        const bool worldMenu2 = loadEnds.load() > 0 && !engineLoading.load() && (pausedFrames >= 2 || (menuNow && runFrames < 2));
+        const bool menu = msrc == 2 ? worldMenu2 : msrc == 1 ? (worldMenu2 || (thr == 0 ? worldMenu : (loadEnds.load() > 0 && !engineLoading.load() && (menuNow.load() ? (textLo < 6 || mLo < 6) : (!recentLoad && (textHi >= 1 || tHi >= 3)))))) : thr == 0 ? worldMenu : (loadEnds.load() > 0 && !engineLoading.load() && (menuNow.load() ? (textLo < 6 || mLo < 6) : (!recentLoad && (textHi >= 1 || tHi >= 3))));   /* v8: world-pause opener removed - 01:55 the watched world read paused in gameplay = menu toggled every frame (one eye level) */
         // v7 (2026-11-25, JJ: "the mini-map is too high ... only the icons from the mini-map have lowered"; diag in gameplay: text 2 but menu 1 map 1):
         // the minimap's 4-7 terrain draws kept the map flag and so the menu. Closing now needs map-level terrain (>= 8) gone for 6 frames (mLo);
         // the world-pause opener ignores the after-load window (the arrival text never pauses the world; JJ: brief pause split after a load).   /* v4/v5/v6: menu text, map terrain, or the world paused (pause screen opens before its text, JJ split) */
         { const bool m = menu && mapCand; if (m != mapNow.exchange(m)) { BVR_LOG("[ac4 menu] MAPSHAPE: %s (terrain draws %u)", m ? "map" : "not the map", pd);
             vr::set_hud_menu_aspect(m && menuSheetMode.load() && menuTall.load() < 1.77f ? menuTall.load() : 16.f / 9.f); } }
-        if (menu != menuNow.exchange(menu)) { BVR_LOG("[ac4 menu] %s (%s)", menu ? "game paused (pause screen / map): menu panel placement" : "gameplay", why); vr::set_hud_menu_now(menu);
-            vr::set_flat_hold(pauseHoldWant.load() && !(menu && menuFlat.load())); menuSinceMs = GetTickCount64(); holdCutDone = false; vr::set_flat_hold_ms(3000); }   // MENUFLAT: the menu's flat frames must reach the screen, not be held
+        if (menu != menuNow.exchange(menu)) { BVR_LOG("[ac4 menu] %s (%s) [src %d: world paused %u update frames, text %u, terrain %u]", menu ? "game paused (pause screen / map): menu panel placement" : "gameplay", why, msrc, pausedFrames, td, pd); vr::set_hud_menu_now(menu);
+            vr::set_flat_hold(pauseHoldWant.load() && !(menu && menuFlat.load())); menuSinceMs = GetTickCount64(); holdCutDone = false; vr::set_flat_hold_ms(pauseHoldMs.load()); }   // MENUFLAT: the menu's flat frames must reach the screen, not be held
         // QUITHOLD (2026-11-25, JJ: quit-to-title dialog "takes a few seconds to appear"; log 02:31:36-39: the dialog's world-less frames were
         // held as the last 3D picture for kFlatHoldMs = 3 s): PAUSEHOLD is only for the pause's OPENING flash; once a menu has been up 1 s
         // its world-less frames go straight to the screen. `aa ac4 quithold off` = old (held 3 s).
-        /* QUITHOLD v2 (JJ: a 16:9 flash in menus with v1 = brief world-less frames no longer held): hold them at most 400 ms once a menu has settled */ { const bool settled = menu && quitHoldCut.load() && GetTickCount64() - menuSinceMs > 1000; if (settled != holdCutDone) { holdCutDone = settled; vr::set_flat_hold_ms(settled ? 400 : 3000); } }
+        /* QUITHOLD v2 (JJ: a 16:9 flash in menus with v1 = brief world-less frames no longer held): hold them at most 400 ms once a menu has settled */ { const bool settled = menu && quitHoldCut.load() && GetTickCount64() - menuSinceMs > 1000; if (settled != holdCutDone) { holdCutDone = settled; vr::set_flat_hold_ms(settled ? std::min(400u, pauseHoldMs.load()) : pauseHoldMs.load()); } }
     }
     holdAllowed = ready && wantNative && !failed && poseValid && world.load() && ran && load_quiet() && (!pauseBranches || branchesSafe) && (gKnown.load() || !titleFlat.load());
     if (frameIsLeft) ++holds;
@@ -1432,12 +1890,14 @@ void frame_edge() {
 // 32-bit frame-generation layer at 03:23 and from the next launch the game's draws, occlusion queries and UI binds no longer reached
 // our hooks (HUD sheet, DLSS depth, census, OCCVIS all dead; occlusion End 6 M -> 0). Each layer's manifest names a disable variable;
 // set for THIS process only (the PC's registry untouched).
+bool ofxrAllowedAtStart = false;   // ALLOWOFXR panel (2026-11-27): what this start decided (the layer loads with the OpenXR loader only)
 void disable_foreign_layers() {
     // ALLOWOFXR (2026-11-25, JJ wants to test OFXR Bridge): launch.ini [AC4VR] AllowOfxr=1 lets OFXR Bridge's layer load (default 0 = kept out).
     wchar_t li[MAX_PATH]; GetModuleFileNameW(nullptr, li, MAX_PATH); if (auto* sl = wcsrchr(li, L'\\')) sl[1] = 0; wcscat_s(li, L"ac4vr\\launch.ini");
     wchar_t si[MAX_PATH]; swprintf_s(si, L"%s\\ac4vr.ini", log::data_dir());   // the launcher rewrites launch.ini: the switch lives in the mod settings
     const bool allowOfxr = GetPrivateProfileIntW(L"AC4VR", L"AllowOfxr", 0, li) != 0 || GetPrivateProfileIntW(L"AC4VR", L"AllowOfxr", 0, si) != 0;
     static const char* vars[] = {"XRFG_DISABLE_OFXR_BRIDGE", "DISABLE_XR_APILAYER_reshade_1", "DISABLE_OpenXRFreePIE"};
+    ofxrAllowedAtStart = allowOfxr;
     for (const char* v : vars) { if (allowOfxr && !strcmp(v, "XRFG_DISABLE_OFXR_BRIDGE")) continue; SetEnvironmentVariableA(v, "1"); _putenv_s(v, "1"); }
     BVR_LOG("[ac4] OpenXR layers kept out of this process: %sReShade XR, OpenXRFreePIE (their own disable switches)%s", allowOfxr ? "" : "OFXR Bridge, ", allowOfxr ? " | OFXR Bridge ALLOWED (launch.ini AllowOfxr=1)" : "");
 }
@@ -1508,6 +1968,25 @@ void apply_cpu_pin(bool on) {
     else BVR_LOG("[ac4 perf] CPUPIN: nothing to pin (%s)", why);
 }
 // Panel (PICTURE > PROCESSOR): what CPUPIN does on this PC.
+// ALLOWOFXR panel switch (2026-11-27, players: "OFXR doesn't inject"): the mod keeps OFXR Bridge's layer out unless AllowOfxr=1.
+// The switch writes the mod settings (and clears/sets launch.ini's old copy of the key); it applies at the next start.
+bool ofxr_allowed() {
+    wchar_t si[MAX_PATH]; swprintf_s(si, L"%s\\ac4vr.ini", log::data_dir());
+    return GetPrivateProfileIntW(L"AC4VR", L"AllowOfxr", 0, si) != 0;
+}
+void set_ofxr_allowed(bool on) {
+    wchar_t si[MAX_PATH]; swprintf_s(si, L"%s\\ac4vr.ini", log::data_dir());
+    WritePrivateProfileStringW(L"AC4VR", L"AllowOfxr", on ? L"1" : L"0", si);
+    wchar_t li[MAX_PATH]; GetModuleFileNameW(nullptr, li, MAX_PATH); if (auto* sl = wcsrchr(li, L'\\')) sl[1] = 0; wcscat_s(li, L"ac4vr\\launch.ini");
+    if (GetFileAttributesW(li) != INVALID_FILE_ATTRIBUTES) WritePrivateProfileStringW(L"AC4VR", L"AllowOfxr", on ? L"1" : L"0", li);
+    BVR_LOG("[ac4 ofxr] panel: OFXR frame generation %s from the next start (this start: %s, layer %s)", on ? "ALLOWED" : "kept out",
+            ofxrAllowedAtStart ? "allowed" : "kept out", ofxr_loaded() ? "loaded" : "not loaded");
+}
+bool ofxr_allowed_at_start() { return ofxrAllowedAtStart; }
+bool ofxr_loaded() {   // OFXR Bridge's layer DLLs (32-bit: _x86; older 64-bit name _diagnostic)
+    return GetModuleHandleW(L"XR_APILAYER_XRFrameBridge_x86.dll") || GetModuleHandleW(L"XR_APILAYER_XRFrameBridge_diagnostic.dll") ||
+           GetModuleHandleW(L"XR_APILAYER_XRFrameBridge.dll");
+}
 bool cpu_pin() { return cpuPin.load(); }
 void set_cpu_pin(bool on) { cpuPin = on; WritePrivateProfileStringW(L"AC4VR", L"CpuPin", on ? L"1" : L"0", settingsPath); apply_cpu_pin(on); }
 int cpu_pin_kind(unsigned* cores) { if (cpuPinKind < 0) { char w[128]; cpuPinMask = choose_cpu_mask(w, sizeof w); unsigned n = 0; for (DWORD_PTR m = cpuPinMask; m; m &= m - 1) ++n; cpuPinCores = n; } if (cores) *cores = cpuPinCores; return cpuPinKind; }
@@ -1534,9 +2013,26 @@ void hold_input_filter(unsigned i, uint16_t* b) {
 // XINPUT1_3 ordinal 2 (XInputGetState): its IAT slot now points at this wrapper, which calls whatever the slot held (Steam included)
 // and applies only HOLDINPUT / PRESSLOG - no synthetic compose (the game's pad already comes from VD / Steam; composing would double it).
 using XiGet_t = DWORD(WINAPI*)(DWORD, void*); XiGet_t padSlotO{}; std::atomic<unsigned> padSlotCalls{};
+// SIMPAD (2026-12-03, fake-headset tests only): the game's pad reads never reach our synthetic pad (Steam answers the export), so the
+// sim could not aim. `aa ac4 simpad lt|rt <ms>`, `simpad rx <value> <ms>`, `simpad off`: forces pad 0 connected with those inputs for
+// the given time, new packet every read. Inactive unless commanded - the headset path is untouched.
+std::atomic<ULONGLONG> simLtUntil{}, simRtUntil{}, simRxUntil{}; std::atomic<int> simRx{}; std::atomic<unsigned> simReads{}, simCaps{}; std::atomic<bool> simConn{false};
+// `simpad on` = pad 0 reported CONNECTED (neutral) by GetState and GetCapabilities (ordinal 4), so the game polls it every frame.
+using XiCaps_t = DWORD(WINAPI*)(DWORD, DWORD, void*); XiCaps_t padCapsO{};
+DWORD WINAPI pad_caps_h(DWORD i, DWORD f, void* c) {
+    const DWORD r = padCapsO ? padCapsO(i, f, c) : ERROR_DEVICE_NOT_CONNECTED;
+    if (i == 0 && c && simConn.load() && r != ERROR_SUCCESS) { BYTE* b = static_cast<BYTE*>(c); memset(b, 0, 20); b[0] = 1; b[1] = 1; ++simCaps; return ERROR_SUCCESS; }
+    return r; }
 DWORD WINAPI pad_slot_h(DWORD i, void* st) {
-    const DWORD r = padSlotO(i, st); ++padSlotCalls;
+    DWORD r = padSlotO(i, st); ++padSlotCalls;
+    if (i == 0 && st) { const ULONGLONG now = GetTickCount64(); const bool lt = now < simLtUntil.load(), rt = now < simRtUntil.load(), rx = now < simRxUntil.load();
+        if (lt || rt || rx || simConn.load()) { char* g = static_cast<char*>(st); if (r != ERROR_SUCCESS) { memset(g, 0, 16); r = ERROR_SUCCESS; }
+            static DWORD pk = 0x5000; *reinterpret_cast<DWORD*>(g) = ++pk;
+            if (lt) g[4 + 2] = char(255); if (rt) g[4 + 3] = char(255); if (rx) *reinterpret_cast<int16_t*>(g + 4 + 8) = int16_t(simRx.load());
+            ++simReads; } }
     if (r != ERROR_SUCCESS || !st || i > 3) return r;
+    if (i == 0) { { const int lt = static_cast<unsigned char*>(st)[4 + 2]; const bool was = cullAimLt.load(); const bool held = lt >= 60 ? true : lt <= 30 ? false : was; if (held && !was) cullAimEdge = GetTickCount64(); cullAimLt = held; }   // CULLAIM
+      haPadLt = int(static_cast<unsigned char*>(st)[4 + 2]); haPadLtMs = GetTickCount64(); ha_on_pad(haPadLt.load() | (int(static_cast<unsigned char*>(st)[4 + 3]) << 8)); }   // v16 RELTRIG (before the panel block: the raw trigger)
     DWORD* packet = static_cast<DWORD*>(st); uint16_t* buttons = reinterpret_cast<uint16_t*>(static_cast<char*>(st) + 4);   // XINPUT_STATE: packet, then Gamepad
     // AUDIT 2 (2026-11-25): the in-headset panel blocks the game's pad on THIS route too (it is the one the game uses) - neutral pad, packet kept.
     if (bvr::input::game_pad_blocked()) { memset(static_cast<char*>(st) + 4, 0, 12); return r; }
@@ -1545,22 +2041,29 @@ DWORD WINAPI pad_slot_h(DWORD i, void* st) {
     static DWORD heldPacket[4]{}; const bool held = holdInput.load(std::memory_order_relaxed) && holdFrame.load(std::memory_order_relaxed) && !afwFrame;
     if (held && holdPacket.load(std::memory_order_relaxed)) *packet = heldPacket[i]; else heldPacket[i] = *packet;
     hold_input_filter(i, buttons);
+    if (i == 0) head_stick_apply(st, packet);   // HEADSTICK
     return r;
 }
 bool patch_pad_slot() {
+    bool padOk = false;
     auto* b = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr)); auto* nt = reinterpret_cast<IMAGE_NT_HEADERS32*>(b + reinterpret_cast<IMAGE_DOS_HEADER*>(b)->e_lfanew);
     const auto dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]; if (!dir.VirtualAddress) return false;
     for (auto* d = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(b + dir.VirtualAddress); d->Name; ++d) {
         if (_stricmp(reinterpret_cast<char*>(b + d->Name), "xinput1_3.dll") || !d->OriginalFirstThunk) continue;
         auto* names = reinterpret_cast<IMAGE_THUNK_DATA32*>(b + d->OriginalFirstThunk); auto* slots = reinterpret_cast<IMAGE_THUNK_DATA32*>(b + d->FirstThunk);
         for (; names->u1.AddressOfData; ++names, ++slots) {
+            if (IMAGE_SNAP_BY_ORDINAL32(names->u1.Ordinal) && IMAGE_ORDINAL32(names->u1.Ordinal) == 4 && !padCapsO) {   // SIMPAD caps
+                DWORD o4{}; if (VirtualProtect(&slots->u1.Function, 4, PAGE_READWRITE, &o4)) { padCapsO = reinterpret_cast<XiCaps_t>(slots->u1.Function);
+                    InterlockedExchange(reinterpret_cast<LONG*>(&slots->u1.Function), LONG(&pad_caps_h)); DWORD ig4{}; VirtualProtect(&slots->u1.Function, 4, o4, &ig4); }
+                continue; }
             if (!IMAGE_SNAP_BY_ORDINAL32(names->u1.Ordinal) || IMAGE_ORDINAL32(names->u1.Ordinal) != 2) continue;
             DWORD old{}; if (!VirtualProtect(&slots->u1.Function, 4, PAGE_READWRITE, &old)) return false;
             padSlotO = reinterpret_cast<XiGet_t>(slots->u1.Function); InterlockedExchange(reinterpret_cast<LONG*>(&slots->u1.Function), LONG(&pad_slot_h));
             DWORD ig{}; VirtualProtect(&slots->u1.Function, 4, old, &ig);
-            BVR_LOG("[ac4 input] PADSLOT: game XInputGetState slot %p (was %p) -> button filter wrapper", (void*)&slots->u1.Function, (void*)padSlotO); return true;
+            BVR_LOG("[ac4 input] PADSLOT: game XInputGetState slot %p (was %p) -> button filter wrapper", (void*)&slots->u1.Function, (void*)padSlotO); padOk = true;
         }
     }
+    if (padOk) { BVR_LOG("[ac4 input] PADSLOT: caps slot (ordinal 4) %s", padCapsO ? "hooked for SIMPAD" : "not found"); return true; }
     BVR_LOG("[ac4 input] PADSLOT: no xinput1_3 ordinal 2 import found"); return false;
 }
 bool install() {
@@ -1571,8 +2074,10 @@ bool install() {
     swprintf_s(settingsPath, L"%s\\ac4vr.ini", log::data_dir());
     eyeRays = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"EyeRays", 1, settingsPath)), 0, 4);
     revProj = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"RevProj", 1, settingsPath)), 0, 4);
+    moonSrc = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"MoonSrc", 1, settingsPath)), 0, 2);
     eyePos = GetPrivateProfileIntW(L"AC4VR", L"EyePos", 1, settingsPath) != 0;
     noCap = GetPrivateProfileIntW(L"AC4VR", L"NoCap", 1, settingsPath) != 0;
+    freeLoads = GetPrivateProfileIntW(L"AC4VR", L"FreeLoads", 0, settingsPath) != 0;   // LOADPACED
     steadyHead = GetPrivateProfileIntW(L"AC4VR", L"SteadyHead", 1, settingsPath) != 0;
     loadRecentre = GetPrivateProfileIntW(L"AC4VR", L"LoadRecentre", 1, settingsPath) != 0;
     uiWide = std::clamp(GetPrivateProfileIntW(L"AC4VR", L"UiWide", 260, settingsPath) * .01f, 1.f, 4.f);
@@ -1586,10 +2091,18 @@ bool install() {
     vr::set_window_mode(GetPrivateProfileIntW(L"AC4VR", L"Window", 0, settingsPath) != 0,
                         GetPrivateProfileIntW(L"AC4VR", L"WindowDist", 300, settingsPath) * .01f, GetPrivateProfileIntW(L"AC4VR", L"WindowWidth", 430, settingsPath) * .01f);
     eyePosCb = GetPrivateProfileIntW(L"AC4VR", L"EyePosCb", 1, settingsPath) != 0;
+    reflCam = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"ReflCam", 1, settingsPath)), 0, 3);   // REFLCAM
+    headStick = GetPrivateProfileIntW(L"AC4VR", L"HeadStick", 0, settingsPath) != 0;   // HEADSTICK
+    menuSrc = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"MenuSrc", 0, settingsPath)), 0, 2); pauseHoldMs = std::min(5000u, unsigned(GetPrivateProfileIntW(L"AC4VR", L"PauseHoldMs", 3000, settingsPath))); vr::set_flat_hold_ms(pauseHoldMs.load());   // MENUSRC / PAUSEHOLDMS
+    { wchar_t b[32]{}; GetPrivateProfileStringW(L"AC4VR", L"CamSteady", L"0", b, 32, settingsPath); csMin = std::clamp(float(_wtof(b)), 0.f, 30.f); GetPrivateProfileStringW(L"AC4VR", L"CamSteadyBeta", L"2", b, 32, settingsPath); csBeta = std::clamp(float(_wtof(b)), 0.f, 100.f); }   // CAMSTEADY
+    { wchar_t b[32]{}; GetPrivateProfileStringW(L"AC4VR", L"CullHold", L"0", b, 32, settingsPath); cullHoldDeg = std::clamp(float(_wtof(b)), 0.f, 45.f); }   // CULLHOLD
+    cullHoldPos = GetPrivateProfileIntW(L"AC4VR", L"CullHoldPos", 0, settingsPath) != 0 ? 1 : 0;
     uvEye = GetPrivateProfileIntW(L"AC4VR", L"UvEye", 0, settingsPath) != 0;
     bvr::frame_inspector::set_cb_patch(&cb_patch_all);   // EYERAYS + UVEYE + EYEDIR (`aa ac4 cbtap off` removes the whole tap: perf A/B)
     eyeDirMode = std::clamp(int(GetPrivateProfileIntW(L"AC4VR", L"EyeDir", 2, settingsPath)), 0, 2); eyeDirGame = eyeDirMode.load() != 0;
     keepPitch = GetPrivateProfileIntW(L"AC4VR", L"LevelHorizon", 0, settingsPath) == 0;
+    { wchar_t b[32]{}; GetPrivateProfileStringW(L"AC4VR", L"MarkerTilt", L"1", b, 32, settingsPath); const float t = float(_wtof(b)); markerTilt = std::isfinite(t) ? std::clamp(t, 0.f, 1.f) : 1.f; }   // MARKERTILT
+    markerFacePos = GetPrivateProfileIntW(L"AC4VR", L"MarkerFacePos", 1, settingsPath) != 0;   // MARKERFACEPOS
     wchar_t t[32]{}; GetPrivateProfileStringW(L"AC4VR", L"WorldScale", L"1", t, 32, settingsPath);
     const float s = float(wcstod(t, nullptr)); worldScale = (std::isfinite(s) && s >= .5f && s <= 2.f) ? s : 1.f;
     const Seam seams[] = {
@@ -1610,11 +2123,23 @@ bool install() {
     { const uintptr_t site = va(kCamSysCopy); int32_t rel = 0; read(reinterpret_cast<void*>(site + 1), &rel, 4);
       if (site + 5 + rel == va(kMatCopy) && patch_call(site, reinterpret_cast<void*>(&camsys_copy))) BVR_LOG("[ac4 cull] camera system write 0x413EBD -> head pose + both-eye fov");
       else BVR_LOG("[ac4 cull] camera system call site mismatch - CULLHEAD off"); }
+    headaim_install();   // HEADAIM census + steer
     { const uintptr_t site = va(kCullFrustSite); int32_t rel = 0; read(reinterpret_cast<void*>(site + 1), &rel, 4);
       if (site + 5 + rel == va(kBuildFrustum) && patch_call(site, reinterpret_cast<void*>(&cullfrust))) BVR_LOG("[ac4 cull] entity frustum 0x718D80 -> head pose + both-eye fov (CULLFRUST)");
       else BVR_LOG("[ac4 cull] entity frustum call site mismatch - CULLFRUST off"); }
     const unsigned b8off = GetPrivateProfileIntW(L"AC4VR", L"B8Off", 0, settingsPath);   // bisect: 1 = no UIBAND hook, 2 = no SAFEMAP
     if (b8off) BVR_LOG("[ac4] B8Off %u (bisect)", b8off); g_b8off = b8off;
+    {   // HEADCAM v3: the camera system's two unlock calls after it writes pos / target / fov
+        const uintptr_t sites[2] = {0x410108, 0x410661}; int ok = 0; hc3Unlock = va(0xAC6580);
+        for (uintptr_t sv : sites) { const uintptr_t site = va(sv); unsigned char op = 0; int32_t rel = 0; read(reinterpret_cast<void*>(site), &op, 1); read(reinterpret_cast<void*>(site + 1), &rel, 4);
+            if (op == 0xE8 && site + 5 + rel == hc3Unlock && patch_call(site, sv == 0x410108 ? reinterpret_cast<void*>(&hc3_thunk_copy) : reinterpret_cast<void*>(&hc3_thunk))) ++ok; }
+        BVR_LOG("[ac4 headcam] v11: camera system writes %d/2 re-pointed (copy 0x410108, compute 0x410661)", ok); ha_init_host(); }
+    {   // REFLSIZE hooks (prologues checked: 0x915E90 / 0x8BAF60 both start 55 8B EC 83 EC)
+        const unsigned char pro[5]{0x55, 0x8B, 0xEC, 0x83, 0xEC}; unsigned char b1[5]{}, b2[5]{};
+        { wchar_t t[16]{}; GetPrivateProfileStringW(L"AC4VR", L"ReflSize", L"0", t, 16, settingsPath); const float f = float(_wtof(t)); reflSize = std::isfinite(f) ? std::clamp(f, 0.f, 1.f) : 1.f; }
+        const bool ok1 = read(reinterpret_cast<void*>(va(0x915E90)), b1, 5) && !memcmp(b1, pro, 5) && MH_CreateHook((void*)va(0x915E90), (void*)refl_job_h, (void**)&reflJobO) == MH_OK && MH_EnableHook((void*)va(0x915E90)) == MH_OK;
+        const bool ok2 = read(reinterpret_cast<void*>(va(0x8BAF60)), b2, 5) && !memcmp(b2, pro, 5) && MH_CreateHook((void*)va(0x8BAF60), (void*)list_cull_h, (void**)&listCullO) == MH_OK && MH_EnableHook((void*)va(0x8BAF60)) == MH_OK;
+        BVR_LOG("[ac4 reflsize] hooks: reflection job %s, list loop %s, factor %.2f", ok1 ? "ok" : "FAILED", ok2 ? "ok" : "FAILED", reflSize.load()); }
     if (!(b8off & 1)) { unsigned char b[8]{}; const unsigned char want[8] = {0x56, 0x8b, 0xf1, 0x8b, 0x0d, 0xd0, 0xe4, 0xab};
       if (read(reinterpret_cast<void*>(va(0x1051AD0)), b, 8) && !memcmp(b, want, 8) && MH_CreateHook((void*)va(0x1051AD0), (void*)uiSize_h, (void**)&uiSizeO) == MH_OK && MH_EnableHook((void*)va(0x1051AD0)) == MH_OK)
           BVR_LOG("[ac4 uiband] HUD screen-size helper 0x1051AD0 hooked (HUD laid out in the 16:9 band)");
@@ -1777,12 +2302,19 @@ const char* rendering_status() {
 }
 unsigned completed_pairs() { return completed; }
 void status() {
+    {   // WINDOWFAST: the headset eye's horizontal tangent span, kept for the next start's 16:9 screen size (x1000 in ac4vr.ini)
+        float a[4]; static int saved = 0;
+        if (vr::eye_fov_angles(0, a)) { const int span = int(std::lround((std::tan(a[1]) - std::tan(a[0])) * 1000.f));
+            if (span > 800 && span < 8000 && span != saved) { saved = span; wchar_t t[16]; swprintf_s(t, L"%d", span); WritePrivateProfileStringW(L"AC4VR", L"EyeTanSpan", t, settingsPath); } }
+    }
     BVR_LOG("[ac4 native] ready %u selected %u failed %u | frames %u stereo %u flat %u pairs %u holds %u timer %u skips %u | setcam %u eye %u othercam %u setups %u fullviews %u cond %u | loads %u/%u%s world %p gen %u pose %u | %s",
         ready.load(), wantNative.load(), failed.load(), frames.load(), stereoFrames.load(), flatFrames.load(), completed.load(), holds.load(), timerCalls.load(), timerSkips.load(),
         setCameraCalls.load(), eyeCalls.load(), otherCamCalls.load(), viewSetups.load(), viewRectForced.load(), condCalls.load(), loadStarts.load(), loadEnds.load(), engineLoading ? " (LOADING)" : "", world.load(), generation, unsigned(poseValid), rendering_status());
     { uint32_t st = 0, pr = 0, fr = 0, mi = 0; vr::load_stereo_stats(&st, &pr, &fr, &mi); BVR_LOG("[ac4 load] LOAD3D %u: DLSS pairs %u | left frames %u, stashed %u, pairs %u, feed frames %u, misses %u", unsigned(load3d.load()), vr::load_stereo_dlss_pairs(), load3dFrames.load(), st, pr, fr, mi); }
     BVR_LOG("[ac4 cull] head %u scale %.2f: camera-system writes %u, widened %u | entity frustum %u widened, %u game (switch %u)", unsigned(cullHead.load()), cullScale.load(), sysWrites.load(), cullWrites.load(), cullFrusts.load(), cullFrustOther.load(), unsigned(cullFrust.load()));
     BVR_LOG("[ac4 parity] eye %d mask %02X frames %u", parityEye.load(), parityMask.load(), parityFrames.load());
+    { const unsigned nl = rcN[0].exchange(0), nr = rcN[1].exchange(0); const int sl = rcSumMm[0].exchange(0), sr = rcSumMm[1].exchange(0);
+      BVR_LOG("[ac4 reflcam] mode %d | reflection uploads %u, moved %u, too far %u, unusable %u | game's reflection camera off this eye's mirror point by L %.1f cm (%u) R %.1f cm (%u)", reflCam.load(), rcSeen.load(), rcPatched.load(), rcFar.load(), rcBad.load(), nl ? sl / 10.0 / nl : 0.0, nl, nr ? sr / 10.0 / nr : 0.0, nr); }
     { unsigned u, mp, pt; bvr::frame_inspector::cb_patch_counts(&u, &mp, &pt);
       BVR_LOG("[ac4 eyerays] mode %d (lens %d) | axes seen %u, patched %u (exact-sized %u, enclosure-sized %u), other %u | constant uploads checked %u, maps %u, changed %u | UVEYE patched %u, other %u", eyeRays.load(), lensMode.load(), erSeen.load(), erPatched.load(), erExact.load(), erEnclosure.load(), erRatioMiss.load(), u, mp, pt, uvPatched.load(), uvOther.load()); }
     BVR_LOG("[ac4 lens] FOVLATE %u: writes %u, later rebuilds given the eye fov back %u | TURNMARGIN x%.2f", unsigned(fovLate.load()), fovLateWrites.load(), fovLateRestores.load(), turnMargin.load());
@@ -1828,10 +2360,14 @@ bool command(const char* args) {
     if (!_strnicmp(args, "heldrun ", 8)) { const int n = atoi(args + 8); AcquireSRWLockShared(&siteLock); const uintptr_t r = n >= 0 && unsigned(n) < siteCount ? sites[n].ret : 0; ReleaseSRWLockShared(&siteLock);
         heldRunIdx = r ? n : -1; BVR_LOG("[ac4 branch] HELDRUN %d (site %08X) runs on the held frame", r ? n : -1, unsigned(r)); return true; }
     if (onoff("uiband", uiBand) || onoff("uiview", uiView)) return true;
-    if (onoff("hold", holdOn) || onoff("branches", pauseBranches) || onoff("zerostep", zeroStep) || onoff("eyes", eyeApply) || onoff("sameeye", sameEye) || onoff("freeloads", freeLoads) || onoff("titlegate", titleGate) || onoff("fullview", forceFull) || onoff("lenshold", lensHold) || onoff("rayfix", rayFix) || onoff("cull", cullHead) || onoff("load3d", load3d) || onoff("cullfrust", cullFrust) || onoff("fovarg", fovArg)) return true;
+    if (onoff("hold", holdOn) || onoff("branches", pauseBranches) || onoff("zerostep", zeroStep) || onoff("freeze", freezeWorld) || onoff("eyes", eyeApply) || onoff("sameeye", sameEye) || onoff("freeloads", freeLoads) || onoff("titlegate", titleGate) || onoff("fullview", forceFull) || onoff("lenshold", lensHold) || onoff("rayfix", rayFix) || onoff("cull", cullHead) || onoff("load3d", load3d) || onoff("cullfrust", cullFrust) || onoff("cullunturn", cullUnturn) || onoff("fovarg", fovArg)) return true;
     if (!_strnicmp(args, "raysign ", 8)) { raySign = std::clamp(atoi(args + 8), -1, 1); BVR_LOG("[ac4 rayfix] offset sign %d", raySign.load()); return true; }
     if (!_strnicmp(args, "cullscale ", 10)) { cullScale = std::clamp(float(atof(args + 10)), .5f, 3.f); BVR_LOG("[ac4 cull] fov tangent scale %.2f", cullScale.load()); return true; }
     if (!_stricmp(args, "revprojloose on") || !_stricmp(args, "revprojloose off")) { revProjLoose = !_stricmp(args, "revprojloose on"); BVR_LOG("[ac4 revproj] loose match %s", revProjLoose.load() ? "on" : "off"); return true; }
+    if (!_stricmp(args, "ofxr on") || !_stricmp(args, "ofxr off")) { set_ofxr_allowed(!_stricmp(args, "ofxr on")); return true; }
+    if (!_stricmp(args, "ofxr")) { BVR_LOG("[ac4 ofxr] setting %d | this start %s | layer %s", ofxr_allowed() ? 1 : 0, ofxrAllowedAtStart ? "allowed" : "kept out", ofxr_loaded() ? "LOADED" : "not loaded"); return true; }
+    if (!_strnicmp(args, "moonsrc", 7)) { if (args[7] == ' ' && isdigit((unsigned char)args[8])) { moonSrc = std::clamp(atoi(args + 8), 0, 2); wchar_t t[8]; swprintf_s(t, L"%d", moonSrc.load()); WritePrivateProfileStringW(L"AC4VR", L"MoonSrc", t, settingsPath); }
+        BVR_LOG("[ac4 moonsrc] mode %d | moon source patched %u (+%u same-frame copies)", moonSrc.load(), msPatched.load(), msSame.load()); return true; }
     if (!_strnicmp(args, "revproj", 7)) { if (args[7] == ' ' && isdigit((unsigned char)args[8])) { revProj = std::clamp(atoi(args + 8), 0, 4); wchar_t t[8]; swprintf_s(t, L"%d", revProj.load()); WritePrivateProfileStringW(L"AC4VR", L"RevProj", t, settingsPath); }
         BVR_LOG("[ac4 revproj] mode %d | uploads matched %u, patched %u, unmatched %u", revProj.load(), rpSeen.load(), rpPatched.load(), rpMiss.load()); return true; }
     if (!_strnicmp(args, "eyerays ", 8) && isdigit((unsigned char)args[8])) { eyeRays = std::clamp(atoi(args + 8), 0, 4); wchar_t t[8]; swprintf_s(t, L"%d", eyeRays.load());
@@ -1863,20 +2399,62 @@ bool command(const char* args) {
             BVR_LOG("[ac4 findvec] done: %u hits", hits); return 0; }, nullptr, 0, nullptr);
         if (th) CloseHandle(th); return true;
     }
+    if (!_strnicmp(args, "reflsize ", 9)) { refl_size_set(float(atof(args + 9))); return true; }
+    if (!_stricmp(args, "reflcull off") || !_stricmp(args, "reflcull on") || !_stricmp(args, "reflcull all")) { refl_cull_set(!_stricmp(args, "reflcull all") ? 2 : !_stricmp(args, "reflcull off") ? 1 : 0); return true; }
     if (!_strnicmp(args, "watchaddr ", 10)) {
         static uintptr_t wa; static bool wo; unsigned v = 0; char w[4]{}; sscanf_s(args + 10, "%x %3s", &v, w, 3); wa = v; wo = w[0] == 'w';
         hw_watch::set_module(base, 0x4A00000); BVR_LOG("[ac4 watch] address %08X (%s)", v, wo ? "writes" : "reads+writes");
         HANDLE th = CreateThread(nullptr, 0, [](void*) -> DWORD { hw_watch::arm(wa, wo, "addr"); return 0; }, nullptr, 0, nullptr); if (th) CloseHandle(th); return true;
     }
+    if (!_stricmp(args, "headaim status") || !_stricmp(args, "headaim 0") || !_stricmp(args, "headaim 1") || !_stricmp(args, "headaim 2") || !_strnicmp(args, "headaim mask ", 13)) {
+        if (!_strnicmp(args, "headaim mask ", 13)) haMask = unsigned(strtoul(args + 13, nullptr, 16)); else if (_stricmp(args, "headaim status")) haMode = args[8] - '0';
+        BVR_LOG("[ac4 headaim] mode %d (0 off, 1 while the reticle is up, 2 always) mask %02X", haMode.load(), haMask.load());
+        for (int k = 0; k < 6; ++k) BVR_LOG("[ac4 headaim]   site %d %08X %s: calls %u, while aiming %u, steered %u | camera system %p", k, unsigned(kCamGetSites[k]), haPatched[k] ? "on" : "--", haCalls[k].load(), haAimCalls[k].load(), haSteered[k].load(), reinterpret_cast<void*>(haSelf[k].load()));
+        return true; }
+    if (!_stricmp(args, "posfreeze on") || !_stricmp(args, "posfreeze off")) { posFreeze = !_stricmp(args, "posfreeze on"); posFreezeTake = posFreeze.load(); BVR_LOG("[ac4 posfreeze] %s", posFreeze.load() ? "ON: head position held, rotation live" : "off"); return true; }
+    if (!_strnicmp(args, "headcam", 7) && (args[7] == 0 || args[7] == ' ')) {
+        if (!_stricmp(args, "headcam reload")) { AcquireSRWLockExclusive(&haLock); ha_load("command"); ReleaseSRWLockExclusive(&haLock); return true; }
+        AcquireSRWLockShared(&haLock); const bool ok = haPlug.command && haPlug.command(args); ReleaseSRWLockShared(&haLock);
+        if (!ok) BVR_LOG("[ac4 headaim-plugin] no plugin loaded - '%s' ignored", args); return true; }
+    if (!_strnicmp(args, "findcam ", 8) && args[8] >= '1' && args[8] <= '3' && !args[9]) { findcam(args[8] - '0'); return true; }
+    if (!_strnicmp(args, "headdirect", 10)) { const char* a = args + 10; while (*a == ' ') ++a;
+        if (!_strnicmp(a, "yaw ", 4) || !_strnicmp(a, "pitch ", 6)) { HdAxis& ax = a[0] == 'y' ? hdYaw : hdPitch; unsigned ad = 0; int k = 0; float sg = 1; sscanf_s(a + (a[0] == 'y' ? 4 : 6), "%x %d %f", &ad, &k, &sg); ax.a = ad; ax.kind = k ? 1 : 0; ax.sign = sg < 0 ? -1.f : 1.f; ax.written = 0; ax.moved = 0; }
+        else if (!_stricmp(a, "on") || !_stricmp(a, "off")) { hdOn = !_stricmp(a, "on") ? 1 : 0; hdYaw.written = 0; hdYaw.moved = 0; hdPitch.written = 0; hdPitch.moved = 0; }
+        BVR_LOG("[ac4 headdirect] %s | yaw %08X %s sign %+.0f | pitch %08X %s sign %+.0f | writes %u, cut-outs %u | yaw err %.1f pitch err %.1f deg", hdOn.load() ? "ON" : "off",
+            unsigned(hdYaw.a), hdYaw.kind ? "deg" : "rad", hdYaw.sign, unsigned(hdPitch.a), hdPitch.kind ? "deg" : "rad", hdPitch.sign, hdWrites.load(), hdCuts.load(), hsYawErr.load() * 57.2958f, hsPitchErr.load() * 57.2958f); return true; }
+    if (!_strnicmp(args, "camsteady ", 10)) { float m = 0, b = csBeta.load(); sscanf_s(args + 10, "%f %f", &m, &b); csMin = std::clamp(m, 0.f, 30.f); csBeta = std::clamp(b, 0.f, 100.f);
+        wchar_t w[32]; swprintf_s(w, L"%.2f", csMin.load()); WritePrivateProfileStringW(L"AC4VR", L"CamSteady", w, settingsPath); swprintf_s(w, L"%.2f", csBeta.load()); WritePrivateProfileStringW(L"AC4VR", L"CamSteadyBeta", w, settingsPath);
+        BVR_LOG("[ac4 camsteady] %s min %.2f Hz beta %.2f | filtered cameras %u, last heading correction %.3f deg", csMin.load() > 0 ? "ON" : "off", csMin.load(), csBeta.load(), csFrames.load(), csLastCorrDeg.load()); return true; }
+    if (!_strnicmp(args, "menusrc ", 8) && args[8] >= '0' && args[8] <= '2' && !args[9]) { menuSrc = args[8] - '0'; const wchar_t v[2] = {wchar_t(L'0' + menuSrc.load()), 0}; WritePrivateProfileStringW(L"AC4VR", L"MenuSrc", v, settingsPath);
+        BVR_LOG("[ac4 menu] MENUSRC %d (%s) | update-frame notes %u, held frames skipped %u", menuSrc.load(), menuSrc == 0 ? "text rule (old)" : menuSrc == 1 ? "text OR the game's own pause on update frames" : "the game's own pause only", msrcUpd.load(), msrcSkip.load()); return true; }
+    if (!_strnicmp(args, "pauseholdms ", 12)) { pauseHoldMs = unsigned(std::clamp(atoi(args + 12), 0, 5000)); wchar_t b[16]; swprintf_s(b, L"%u", pauseHoldMs.load()); WritePrivateProfileStringW(L"AC4VR", L"PauseHoldMs", b, settingsPath); vr::set_flat_hold_ms(pauseHoldMs.load());
+        BVR_LOG("[ac4 menu] PAUSEHOLDMS %u: world-less frames show the last 3D picture at most this long", pauseHoldMs.load()); return true; }
+    if (!_strnicmp(args, "cullhold ", 9)) { cullHoldDeg = std::clamp(float(atof(args + 9)), 0.f, 45.f); wchar_t b[32]; swprintf_s(b, L"%.1f", cullHoldDeg.load()); WritePrivateProfileStringW(L"AC4VR", L"CullHold", b, settingsPath);
+        BVR_LOG("[ac4 cull] CULLHOLD %.1f deg (0 = live head) | retakes %u, held writes %u", cullHoldDeg.load(), chRetakes.load(), chHeld.load()); return true; }
+    if (!_stricmp(args, "cullholdpos 0") || !_stricmp(args, "cullholdpos 1")) { cullHoldPos = args[12] - '0'; WritePrivateProfileStringW(L"AC4VR", L"CullHoldPos", cullHoldPos ? L"1" : L"0", settingsPath);
+        BVR_LOG("[ac4 cull] CULLHOLDPOS %d (%s)", cullHoldPos.load(), cullHoldPos ? "head centre" : "this frame's eye position (old)"); return true; }
+    if (!_strnicmp(args, "headstick", 9)) { const char* a = args + 9; while (*a == ' ') ++a;
+        if (!_stricmp(a, "on") || !_stricmp(a, "off")) { headStick = !_stricmp(a, "on"); WritePrivateProfileStringW(L"AC4VR", L"HeadStick", headStick ? L"1" : L"0", settingsPath); }
+        else if (!_strnicmp(a, "gain ", 5)) hsGain = std::clamp(float(atof(a + 5)), .2f, 20.f);
+        else if (!_strnicmp(a, "dz ", 3)) hsDz = std::clamp(float(atof(a + 3)), 0.f, .4f);
+        else if (!_strnicmp(a, "smooth ", 7)) hsTau = std::clamp(float(atof(a + 7)), 0.f, .5f);
+        else if (!_strnicmp(a, "sign ", 5)) { float x = 1, y = 1, c = 1; sscanf_s(a + 5, "%f %f %f", &x, &y, &c); hsSignX = x < 0 ? -1.f : 1.f; hsSignY = y < 0 ? -1.f : 1.f; hsSignC = c < 0 ? -1.f : 1.f; }
+        BVR_LOG("[ac4 headstick] smoothing %.3f s | %s gain %.2f dz %.2f signs x %+.0f y %+.0f comp %+.0f | active %d frames %u injected %u | yaw err %.1f deg pitch err %.1f deg | camera turn absorbed %.1f deg",
+            hsTau.load(), headStick.load() ? "ON" : "off", hsGain.load(), hsDz.load(), hsSignX.load(), hsSignY.load(), hsSignC.load(), int(hsActive.load()), hsFrames.load(), hsInjected.load(),
+            hsYawErr.load() * 57.2958f, hsPitchErr.load() * 57.2958f, hsCompSum.load() * 57.2958f); return true; }
+    if (!_strnicmp(args, "reflcam ", 8) && args[8] >= '0' && args[8] <= '3' && !args[9]) { reflCam = args[8] - '0'; const wchar_t v[2] = {wchar_t(L'0' + reflCam.load()), 0}; WritePrivateProfileStringW(L"AC4VR", L"ReflCam", v, settingsPath);
+        BVR_LOG("[ac4 reflcam] mode %d (%s) | reflection uploads %u, moved %u, too far %u, unusable %u", reflCam.load(), reflCam == 0 ? "game, measure only" : reflCam == 1 ? "each eye's own mirror point (draw's eye)" : reflCam == 2 ? "halfway" : "v1 (camera at upload)", rcSeen.load(), rcPatched.load(), rcFar.load(), rcBad.load()); return true; }
     if (!_stricmp(args, "eyeposcb on") || !_stricmp(args, "eyeposcb off")) { eyePosCb = !_stricmp(args, "eyeposcb on"); WritePrivateProfileStringW(L"AC4VR", L"EyePosCb", eyePosCb ? L"1" : L"0", settingsPath);
         BVR_LOG("[ac4 eyeposcb] %s (patched %u)", eyePosCb ? "on: lighting constants get each eye's own position" : "off", epcPatched.load()); return true; }
+    if (!_stricmp(args, "mknewest on") || !_stricmp(args, "mknewest off")) { mkNewest = !_stricmp(args, "mknewest on");
+        BVR_LOG("[ac4 markers] MKNEWEST %s", mkNewest.load() ? "on: each marker uses its newest anchor" : "off: first anchor found (old)"); return true; }
     if (!_strnicmp(args, "window ", 7)) {   // WINDOW: `aa ac4 window on|off [distance_m width_m]` (saved)
         char w[8]{}; float d = 0, wd = 0; const int n = sscanf_s(args + 7, "%7s %f %f", w, unsigned(sizeof w), &d, &wd);
         if (n < 1 || (_stricmp(w, "on") && _stricmp(w, "off"))) return false;
         float cd = 0, cw = 0; { wchar_t t[16]; GetPrivateProfileStringW(L"AC4VR", L"WindowDist", L"300", t, 16, settingsPath); cd = float(_wtoi(t)) * .01f;
                                 GetPrivateProfileStringW(L"AC4VR", L"WindowWidth", L"430", t, 16, settingsPath); cw = float(_wtoi(t)) * .01f; }
         if (n >= 3 && d > .5f && wd > .3f) { cd = d; cw = wd; }
-        const bool on = !_stricmp(w, "on"); vr::set_window_mode(on, cd, cw);
+        const bool on = !_stricmp(w, "on"); vr::set_window_mode(on, cd, cw); bvr::acb::window_screen_changed(on);   // WINLIVE
         wchar_t t[16]; WritePrivateProfileStringW(L"AC4VR", L"Window", on ? L"1" : L"0", settingsPath);
         swprintf_s(t, L"%d", int(std::lround(cd * 100))); WritePrivateProfileStringW(L"AC4VR", L"WindowDist", t, settingsPath);
         swprintf_s(t, L"%d", int(std::lround(cw * 100))); WritePrivateProfileStringW(L"AC4VR", L"WindowWidth", t, settingsPath);
@@ -1923,6 +2501,7 @@ bool command(const char* args) {
     if (!_stricmp(args, "menuflat on") || !_stricmp(args, "menuflat off")) { menuFlat = !_stricmp(args, "menuflat on"); WritePrivateProfileStringW(L"AC4VR", L"MenuFlat", menuFlat ? L"1" : L"0", settingsPath);
         vr::set_flat_hold(pauseHoldWant.load() && !(menuFlat.load() && menuNow.load()));
         BVR_LOG("[ac4 menu] MENUFLAT %s", menuFlat.load() ? "on: pause / map shown as one flat picture on the floating screen (like the main menu)" : "off: pause / map in stereo"); return true; }
+    if (!_strnicmp(args, "cullaim ", 8)) { cullAimMs = std::clamp(atoi(args + 8), 0, 3000); BVR_LOG("[ac4 cull] CULLAIM %d ms: no head pose in the camera object after the aim press (skipped writes so far %u)", cullAimMs.load(), cullAimSkips.load()); return true; }
     if (!_stricmp(args, "menucull on") || !_stricmp(args, "menucull off")) { menuCullOff = !_stricmp(args, "menucull on"); BVR_LOG("[ac4 cull] MENUCULL %s", menuCullOff.load() ? "on: no head pose in the camera system while a menu is up" : "off: head pose in menus too (old)"); return true; }
     if (!_stricmp(args, "holdpacket on") || !_stricmp(args, "holdpacket off")) { holdPacket = !_stricmp(args, "holdpacket on"); BVR_LOG("[ac4 hold] HOLDPACKET %s", holdPacket.load() ? "on" : "off"); return true; }
     if (!_stricmp(args, "earlypause on") || !_stricmp(args, "earlypause off")) { earlyPause = !_stricmp(args, "earlypause on"); BVR_LOG("[ac4 menu] EARLYPAUSE %s", earlyPause.load() ? "on" : "off"); return true; }
@@ -1960,6 +2539,13 @@ bool command(const char* args) {
     if (!_strnicmp(args, "menuaspect ", 11)) { const float a = float(atof(args + 11)); if (!(a > .5f && a < 2.f)) return false; menuTall = a;
         vr::set_hud_menu_aspect(mapNow.load() && a < 1.77f ? a : 16.f / 9.f); wchar_t t[16]; swprintf_s(t, L"%d", int(std::lround(a * 1000))); WritePrivateProfileStringW(L"AC4VR", L"MenuAspect", t, settingsPath);
         BVR_LOG("[ac4 menu] MENUTALL aspect %.3f (HUD box swaps %u)", a, menuTallSwaps.load()); return true; }
+    if (!_strnicmp(args, "simpad", 6)) { const char* a = args + 6; while (*a == ' ') ++a; const ULONGLONG now = GetTickCount64(); int v = 0, ms = 0;
+        if (!_strnicmp(a, "lt ", 3)) simLtUntil = now + ULONGLONG(std::clamp(atoi(a + 3), 0, 20000));
+        else if (!_strnicmp(a, "rt ", 3)) simRtUntil = now + ULONGLONG(std::clamp(atoi(a + 3), 0, 20000));
+        else if (!_strnicmp(a, "rx ", 3) && sscanf_s(a + 3, "%d %d", &v, &ms) == 2) { simRx = std::clamp(v, -32768, 32767); simRxUntil = now + ULONGLONG(std::clamp(ms, 0, 20000)); }
+        else if (!_stricmp(a, "on")) simConn = true;
+        else { simLtUntil = 0; simRtUntil = 0; simRxUntil = 0; simConn = false; }
+        BVR_LOG("[ac4 input] SIMPAD %s (reads injected so far %u, game pad reads %u, caps answered %u, caps slot %s)", a, simReads.load(), padSlotCalls.load(), simCaps.load(), padCapsO ? "hooked" : "NONE"); return true; }
     if (!_stricmp(args, "holdinput on") || !_stricmp(args, "holdinput off")) { holdInput = !_stricmp(args, "holdinput on"); BVR_LOG("[ac4 hold] HOLDINPUT %s (button changes moved to update frames %u, game pad reads through PADSLOT %u)", holdInput.load() ? "on" : "off", holdInputFrozen.load(), padSlotCalls.load()); return true; }
     if (!_stricmp(args, "titleflat on") || !_stricmp(args, "titleflat off")) { titleFlat = !_stricmp(args, "titleflat on"); BVR_LOG("[ac4 menu] TITLEFLAT %s (front-end worlds known %u)", titleFlat.load() ? "on" : "off", frontN); return true; }
     if (!_strnicmp(args, "menuzoom ", 9)) { const float z = float(atof(args + 9)); if (!(z >= 1.f && z <= 3.f)) return false; menuZoom = z;
@@ -1997,6 +2583,15 @@ void select(bool on) { wantNative = on; dlss::reset(); afw::reset(); if (on) rec
 void recenter() { recentre = true; dlss::reset(); afw::reset(); }
 int present_eye() { return renderEye; }
 bool camera_axes(float eye[9], float game[9], float pos[3]) { return camera_axes_impl(eye, game, pos); }   // MATCAP
+// AIMMARK (2026-12-02): the aim line - mode 1 = the head-free game camera (the HUD reticle's own centre), mode 2 = the HEAD's look
+// (game camera x head pose, mid-eye) - origin + unit forward in world units.
+bool aim_ray(int mode, float o[3], float d[3]) {
+    if (!haveGame || !stereo_active()) return false;
+    alignas(16) float m[16]; if (mode == 2) eye_matrix(gameMatrix, pose.head, worldScale.load(), m); else memcpy(m, gameMatrix, 64);
+    const float l = std::sqrt(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]); if (!(l > 1e-6f) || !std::isfinite(l)) return false;
+    for (int k = 0; k < 3; ++k) { o[k] = m[12 + k]; d[k] = m[4 + k] / l; }
+    return true;
+}
 int render_eye() { return eyeNow; }
 bool lens_shift(float out[2]) {
     if (frameLens.load(std::memory_order_relaxed) != 1 || !eyeNow || !havePatch || exactRH.v[0][0] == 0) return false;
@@ -2004,22 +2599,42 @@ bool lens_shift(float out[2]) {
 }
 // MARKEREYES (B10): the visible anchors of the last two HUD layer frames (world point + layer / stage NDC), deduplicated.
 int marker_anchors(float (*out)[5], int maxN) {
-    const unsigned f = uiLayerCalls.load(); int n = 0;
+    // MKNEWEST (2026-11-29, JJ: world markers "appear to get closer to the camera when turning the camera fast"): duplicates of one
+    // marker from the last two UI frames kept the FIRST found in ring order - often the older frame, whose stage position lags a fast
+    // turn by a frame; left and right eye frames (alternate engine frames) then got different errors = a sideways eye difference = false
+    // depth. The NEWEST anchor of each marker is kept. `aa fx mknewest on|off` (default on) = the old rule for A/B.
+    const unsigned f = uiLayerCalls.load(); int n = 0; unsigned fr[256]{};
+    const bool newest = mkNewest.load(std::memory_order_relaxed);
     AcquireSRWLockShared(&anchorLock);
-    for (int i = 0; i < 256 && n < maxN; ++i) { const Anchor& a = anchors[i];
+    for (int i = 0; i < 256; ++i) { const Anchor& a = anchors[i];
         if (!a.on || a.which != 0 || f - a.frame > 2) continue;
-        bool dup = false; for (int j = 0; j < n; ++j) { const float dx = out[j][0] - a.w[0], dy = out[j][1] - a.w[1], dz = out[j][2] - a.w[2]; if (dx * dx + dy * dy + dz * dz < .04f) { dup = true; break; } }
-        if (!dup) { out[n][0] = a.w[0]; out[n][1] = a.w[1]; out[n][2] = a.w[2]; out[n][3] = a.ndc[0]; out[n][4] = a.ndc[1]; ++n; } }
+        int dup = -1; for (int j = 0; j < n; ++j) { const float dx = out[j][0] - a.w[0], dy = out[j][1] - a.w[1], dz = out[j][2] - a.w[2]; if (dx * dx + dy * dy + dz * dz < .04f) { dup = j; break; } }
+        if (dup >= 0) { if (newest && int(a.frame - fr[dup]) > 0) { out[dup][0] = a.w[0]; out[dup][1] = a.w[1]; out[dup][2] = a.w[2]; out[dup][3] = a.ndc[0]; out[dup][4] = a.ndc[1]; fr[dup] = a.frame; } continue; }
+        if (n >= maxN) continue;
+        out[n][0] = a.w[0]; out[n][1] = a.w[1]; out[n][2] = a.w[2]; out[n][3] = a.ndc[0]; out[n][4] = a.ndc[1]; fr[n] = a.frame; ++n; }
     ReleaseSRWLockShared(&anchorLock);
     return n;
 }
 // The current eye frame's projection of a world point (render thread): eye picture NDC, plus the scale from the HUD stage's NDC
 // (game fov, 16:9) to the eye picture's NDC that keeps a piece's angular size.
-bool eye_ndc(const float w[3], float out[2], float* sx, float* sy) {
+int marker_anchors_off(float (*out)[5], int maxN) {   // MKPIN v2 (2026-11-30): MKPIN v1 took ANY unused anchor -> the blue icon flew round
+    // stretched on a card at a wrong point (JJ: "like an evil spirit ... landed on the ceiling"). Only anchors the game projected as off screen.
+    const unsigned f = uiLayerCalls.load(); int n = 0;
+    AcquireSRWLockShared(&anchorLock);
+    for (int i = 0; i < 256 && n < maxN; ++i) { const Anchor& a = anchors[i];
+        if (a.on || a.which != 0 || f - a.frame > 2 || a.frame == 0) continue;
+        bool dup = false; for (int j = 0; j < n && !dup; ++j) { const float dx = out[j][0] - a.w[0], dy = out[j][1] - a.w[1], dz = out[j][2] - a.w[2]; dup = dx * dx + dy * dy + dz * dz < .04f; }
+        if (dup) continue;
+        out[n][0] = a.w[0]; out[n][1] = a.w[1]; out[n][2] = a.w[2]; out[n][3] = a.ndc[0]; out[n][4] = a.ndc[1]; ++n; }
+    ReleaseSRWLockShared(&anchorLock);
+    return n;
+}
+bool eye_ndc(const float w[3], float out[2], float* sx, float* sy, float* depth) {
     if (!eyeNow || !current.valid || !(sysFov > .1f && sysFov < 3.f)) return false;
     const math::M v = math::mul(current.view, current.projection); float c[4];
     for (int j = 0; j < 4; ++j) c[j] = w[0] * v.v[0][j] + w[1] * v.v[1][j] + w[2] * v.v[2][j] + v.v[3][j];
     if (c[3] <= 1e-4f) return false;
+    if (depth) *depth = c[3];
     out[0] = c[0] / c[3]; out[1] = c[1] / c[3];
     const float g11 = 1.f / std::tan(sysFov * .5f), g00 = g11 / (16.f / 9.f);
     if (sx) *sx = current.projection.v[0][0] / g00; if (sy) *sy = current.projection.v[1][1] / g11;
@@ -2029,6 +2644,11 @@ bool eye_ndc(const float w[3], float out[2], float* sx, float* sy) {
 // §5c): the piece's stage NDC p is placed on an upright card at the marker's world point W facing the head-free game camera's
 // POSITION, scaled so the game camera sees the game's own layout (world units per stage NDC = depth / stage P00, P11). Per eye:
 // clip = K0 + p.x Kx + p.y Ky with K0 = VP (W - a.x kx R - a.y ky U, 1), Kx = VP (kx R, 0), Ky = VP (ky U, 0); a = the anchor on the stage.
+void set_marker_tilt(float t) { if (!std::isfinite(t)) return; t = std::clamp(t, 0.f, 1.f); markerTilt = t; wchar_t b[32]; swprintf_s(b, L"%.2f", t); WritePrivateProfileStringW(L"AC4VR", L"MarkerTilt", b, settingsPath); }
+float marker_tilt() { return markerTilt.load(); }
+bool refl_lens_map(float m[4]) { if (!eyeNow || !reflMapOk) return false; memcpy(m, reflMap, 16); return true; }
+void set_marker_face_pos(bool on) { markerFacePos = on; WritePrivateProfileStringW(L"AC4VR", L"MarkerFacePos", on ? L"1" : L"0", settingsPath); }
+bool marker_face_pos() { return markerFacePos.load(); }
 bool marker_card(const float w[3], float ax, float ay, float k[3][4]) {
     if (!eyeNow || !current.valid || !haveGame || !(sysFov > .1f && sysFov < 3.f)) return false;
     const V3 W{w[0], w[1], w[2]}, C{gameMatrix[12], gameMatrix[13], gameMatrix[14]}, F = norm(V3{gameMatrix[4], gameMatrix[5], gameMatrix[6]}), Rg{gameMatrix[0], gameMatrix[1], gameMatrix[2]};
@@ -2036,7 +2656,15 @@ bool marker_card(const float w[3], float ax, float ay, float k[3][4]) {
     const float g11 = 1.f / std::tan(sysFov * .5f), g00 = g11 / (16.f / 9.f), kx = depth / g00, ky = depth / g11;
     // JJ 2026-11-27: "not just upright, but doesn't rotate on its y-axis either, unless the camera rotates" -> the card faces the game
     // camera's HEADING (level), never the eye or the camera's position: only a game-camera turn turns it (§5b, not §5c).
-    V3 n = norm(V3{-F.x, -F.y, 0}); if (std::fabs(F.x) + std::fabs(F.y) < 1e-3f) n = norm(V3{-gameMatrix[8], -gameMatrix[9], 0});
+    // MARKERTILT (2026-11-30, JJ: looking down steeply the loot icon / amount are upright cards seen edge-on = hard to read): the card
+    // also leans back with the game camera's PITCH (fraction markerTilt, 1 = faces the camera); still never rolls, never follows the head.
+    const float tilt = markerTilt.load(std::memory_order_relaxed);
+    V3 n = norm(V3{-F.x, -F.y, -F.z * tilt}); if (std::fabs(F.x) + std::fabs(F.y) < 1e-3f) n = norm(V3{-gameMatrix[8], -gameMatrix[9], 0});
+    // MARKERFACEPOS (2026-12-01 00:0x, JJ: "They are squashing" in the headset while the captures - head along the camera heading - show
+    // round dots): a card facing the camera HEADING is seen from the side when the head turns to look at it. Face the game camera's
+    // POSITION instead (§5c): turns when the camera swings or moves, never with the head (the head turns about the camera point); the
+    // pitch part keeps MARKERTILT. `aa fx markerface pos|heading` (ini MarkerFacePos, default pos).
+    if (markerFacePos.load(std::memory_order_relaxed)) { const V3 t{C.x - W.x, C.y - W.y, (C.z - W.z) * tilt}; if (std::fabs(t.x) + std::fabs(t.y) > 1e-3f) n = norm(t); }
     V3 R = norm(cross(V3{0, 0, 1}, n)); if (R.x * Rg.x + R.y * Rg.y + R.z * Rg.z < 0) R = mulv(R, -1);
     V3 U = norm(cross(n, R)); if (U.z < 0) U = mulv(U, -1);
     const math::M v = math::mul(current.view, current.projection);
@@ -2052,7 +2680,14 @@ bool eye_view_proj(float vp[16], float inv[16], float pos[3]) {
     for (int i = 0; i < 4; ++i) for (int j = 0; j < 4; ++j) { vp[i * 4 + j] = v.v[i][j]; inv[i * 4 + j] = iv.v[i][j]; }
     float e[9], g[9]; return camera_axes_impl(e, g, pos);
 }
+// TAGJIT: the DLSS nudge of the eye frame being rendered (picture pixels) and the picture size it refers to.
+bool last_jitter(float& x, float& y, unsigned& w, unsigned& h) { x = lastJx.load(std::memory_order_relaxed); y = lastJy.load(std::memory_order_relaxed); w = lastJw; h = lastJh; return w && h; }
 float world_scale() { return worldScale.load(); }
+// HEADAIMROW (0.2.0, JJ 2026-12-05): panel switch for head aim; the plugin owns the state (ini HeadCam) - set through its own command.
+static int haPanelOn = -1;
+bool head_aim() { if (haPanelOn < 0) haPanelOn = GetPrivateProfileIntW(L"AC4VR", L"HeadCam", 1, settingsPath) != 0; return haPanelOn != 0; }
+void set_head_aim(bool on) { haPanelOn = on; AcquireSRWLockShared(&haLock); const bool ok = haPlug.command && haPlug.command(on ? "headcam on" : "headcam off"); ReleaseSRWLockShared(&haLock);
+    if (!ok) WritePrivateProfileStringW(L"AC4VR", L"HeadCam", on ? L"1" : L"0", settingsPath); BVR_LOG("[ac4 headcam] panel: head aim %s%s", on ? "ON" : "off", ok ? "" : " (plugin not loaded - saved for the next start)"); }
 bool level_horizon() { return !keepPitch; }
 void set_level_horizon(bool on) { keepPitch = !on; WritePrivateProfileStringW(L"AC4VR", L"LevelHorizon", on ? L"1" : L"0", settingsPath); }
 void set_world_scale(float v) { if (!std::isfinite(v)) return; v = std::clamp(v, .5f, 2.f); worldScale = v; wchar_t t[32]; swprintf_s(t, L"%.3f", v); WritePrivateProfileStringW(L"AC4VR", L"WorldScale", t, settingsPath); }

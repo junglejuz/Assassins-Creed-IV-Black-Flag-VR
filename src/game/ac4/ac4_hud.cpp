@@ -6,10 +6,12 @@
 // The eye pictures stay HUD-free; the sheet is the HUD panel layer (vr::set_hud_texture_provider), shown room-fixed per eye.
 // Scope hooks are generic return-address trampolines (x86), so the hooked functions' calling conventions do not matter.
 #include "game/ac4/ac4_hud.h"
+#include "game/ac4/ac4_fx.h"
 #include "game/ac4/acb_window.h"
 #include "game/ac4/native_stereo.h"
 #include "game/ac4/dlss.h"
 #include "core/gfx/frame_inspector.h"
+#include "core/gfx/ctx_twin.h"
 #include "core/gfx/blit.h"
 #include "core/gfx/hud_capture.h"
 #include "core/gfx/gfx_hud.h"
@@ -19,6 +21,7 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <MinHook.h>
+#include <intrin.h>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -40,6 +43,10 @@ std::atomic<bool> menuEyes{true}; std::atomic<unsigned> menuEyeBinds{};
 // The hologram room behind stays in the eyes. `aa hud menusheet on|off` (ini MenuSheet, default on).
 std::atomic<bool> menuSheet{true};
 std::atomic<unsigned> scopes{}, subs{}, sheetFrames{}, otherBinds{}, multiUi{};
+// UIGAP (2026-11-27, JJ with OFXR: "HUD markers are still jumping into the 2D HUD sheet"; his log: every marker piece our hooks saw went
+// to the eye = the escaping ones were never seen). A frame whose UI step bound the sheet but whose draws never reached our draw hooks =
+// d3d11 called a function we have not hooked (context table switch). Logged with time and eye (first 40), counted in the status line.
+std::atomic<unsigned> uiDrawsThisFrame{}, uiGapFrames{}, uiLowFrames{}; float uiDrawAvg = 0.f;
 thread_local int depth = 0;
 thread_local uintptr_t rets[32]; thread_local int top = 0;
 // FINALONLY (minimap round map missing on the sheet): only the scene's final picture is substituted, identified as the render
@@ -52,7 +59,83 @@ void note_final_target() {
     if (!rtv) return; ID3D11Resource* r = nullptr; rtv->GetResource(&r); rtv->Release();
     if (r) { if (finalRes) finalRes->Release(); finalRes = r; }
 }
-extern "C" void __cdecl ac4hud_push(uintptr_t ret) { if (top < 32) rets[top] = ret; ++top; if (depth++ == 0) { ++scopes; note_final_target(); bvr::frame_inspector::set_cb_shadow(true); bvr::frame_inspector::map_ptr_scope(true); } }   // B10: the UI's constants are copied only during the UI pass (MARKEREYES)
+// OFXRMK-3 (2026-11-29): all 16 whole-frame UI escapes under OFXR were RIGHT-eye frames with the context table in its known switched
+// state at Present, and CTXTWIN saw no new function all session - the likely gap: a function variant that lives only for moments inside
+// the UI step (OFXR switching protection from its thread), between our polls. Poll at EVERY UI scope entry (cheap compares) and log
+// when that is where a new variant turns up.
+void ui_scope_poll() {
+    if (!immCtx) return;
+    const unsigned before = ::bvr::gfx::ctxtwin::state().switches;
+    ::bvr::gfx::ctxtwin::poll(immCtx);
+    static unsigned logged = 0;
+    if (::bvr::gfx::ctxtwin::state().switches != before && logged++ < 40)
+        BVR_LOG("[ac4 hud] OFXRMK-3: a new context function variant caught at a UI step (eye %d, scope depth %d)", ::bvr::aa::native::render_eye(), depth);
+}
+// OWNERTRACE (HUDOWNER H3, 2026-12-01): `aa hud ownertrace N` logs, for the next N UI draw entries, the call chain above the UI draw
+// (code addresses on the stack that follow a CALL, scanned 2 KB up - the engine's aligned frames break EBP walks) + this frame's UI
+// draw index (aligns with `aa fx hudcensus`). Names the display-object code that draws each marker piece = where an owner can ride.
+std::atomic<int> ownerTrace{0};
+uintptr_t textLo{}, textHi{};
+bool after_call(uintptr_t a) {
+    if (a < textLo + 7 || a >= textHi) return false;
+    const unsigned char* p = reinterpret_cast<const unsigned char*>(a);
+    __try { return p[-5] == 0xE8 || (p[-2] == 0xFF && (p[-1] & 0x38) == 0x10) || (p[-3] == 0xFF && (p[-2] & 0x38) == 0x10) || (p[-6] == 0xFF && (p[-5] & 0x38) == 0x10); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+// OWNERLINK (HUDOWNER H3): 0x1123600(vp, world, xy, behind) cdecl is called ONLY by the three world-widget updates. Widget = behind - 0x6C
+// (callers 0x19422D4 / 0x196516A, UI handle at +0x74) or world - 0x230 (0x195C28A, parameter object at +0x270). Kept per frame; the
+// owner trace reports any stack slot of a UI draw that equals a widget, its handle, or its handle's target = an exact owner link.
+struct Widget { uintptr_t w, h, ret; float xy[2]; unsigned char behind, on; };
+Widget widgets[128]; std::atomic<unsigned> widgetN{}; unsigned widgetSeq = 0; SRWLOCK widgetLock = SRWLOCK_INIT;
+using WProj_t = unsigned char(__cdecl*)(void*, const float*, float*, unsigned char*); WProj_t wprojO{};
+unsigned char __cdecl wproj_h(void* vp, const float* world, float* xy, unsigned char* behind) {
+    const unsigned char r = wprojO(vp, world, xy, behind);
+    const uintptr_t ret = uintptr_t(_ReturnAddress()) - base + 0x400000;
+    uintptr_t w = 0, h = 0;
+    __try {
+        if (ret == 0x195C28A) { w = uintptr_t(world) - 0x230; h = *reinterpret_cast<uintptr_t*>(w + 0x270); }
+        else { w = uintptr_t(behind) - 0x6C; h = *reinterpret_cast<uintptr_t*>(w + 0x74); }
+        AcquireSRWLockExclusive(&widgetLock);
+        Widget& x = widgets[widgetSeq++ % 128]; x = Widget{w, h, ret, {xy ? xy[0] : 0.f, xy ? xy[1] : 0.f}, behind ? *behind : (unsigned char)0, r};
+        if (widgetN < 128) ++widgetN;
+        ReleaseSRWLockExclusive(&widgetLock);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+void owner_link(const uintptr_t* sp) {
+    Widget ws[128]; unsigned n; AcquireSRWLockShared(&widgetLock); n = widgetN.load(); memcpy(ws, widgets, sizeof ws); ReleaseSRWLockShared(&widgetLock);
+    if (!n) return;
+    int hits = 0;
+    __try {
+        for (int i = 0; i < 512 && hits < 6; ++i) {
+            const uintptr_t v = sp[i]; if (v < 0x10000) continue;
+            for (unsigned k = 0; k < n; ++k) {
+                const char* what = v == ws[k].w ? "widget" : v == ws[k].h ? "handle" : nullptr;
+                uintptr_t tgt = 0; if (!what && ws[k].h > 0x10000) { tgt = ws[k].h; }
+                if (!what && tgt && v == *reinterpret_cast<const uintptr_t*>(tgt)) what = "handle->target";
+                if (what) { ++hits; BVR_LOG("[ac4 hud] OWNERLINK uidraw %u stack slot %d = %s of widget %08X (caller %08X, xy %.3f %.3f, on %d)", uiDrawsThisFrame.load(),
+                                            i, what, unsigned(ws[k].w), unsigned(ws[k].ret), ws[k].xy[0], ws[k].xy[1], int(ws[k].on)); break; }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+void owner_trace(uintptr_t ret, const uintptr_t* sp) {
+    if (ownerTrace.load(std::memory_order_relaxed) <= 0) return;
+    owner_link(sp);
+    if (!textLo) { textLo = va(0x401000); textHi = va(0x1E00000); }
+    char buf[512]; int n = snprintf(buf, sizeof buf, "[ac4 hud] OWNERTRACE eye %d uidraw %u depth %d ret %08X chain:", ::bvr::aa::native::render_eye(),
+                                   uiDrawsThisFrame.load(), depth, unsigned(ret - base + 0x400000));
+    int found = 0;
+    __try {
+        for (int i = 0; i < 512 && found < 12 && n < int(sizeof buf) - 24; ++i) {
+            const uintptr_t v = sp[i];
+            if (after_call(v)) { n += snprintf(buf + n, sizeof buf - n, " %08X", unsigned(v - base + 0x400000)); ++found; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    BVR_LOG("%s", buf);
+    ownerTrace.fetch_sub(1, std::memory_order_relaxed);
+}
+extern "C" void __cdecl ac4hud_push(uintptr_t ret) { owner_trace(ret, reinterpret_cast<const uintptr_t*>(_AddressOfReturnAddress()) + 1); if (top < 32) rets[top] = ret; ++top; ui_scope_poll(); if (depth++ == 0) { ++scopes; note_final_target(); bvr::frame_inspector::set_cb_shadow(true); bvr::frame_inspector::map_ptr_scope(true); } }   // B10: the UI's constants are copied only during the UI pass (MARKEREYES)
 void ui_scope_ended();
 extern "C" uintptr_t __cdecl ac4hud_pop() { --depth; --top; if (depth == 0) { ui_scope_ended(); bvr::frame_inspector::set_cb_shadow(false); bvr::frame_inspector::map_ptr_scope(false); } return top >= 0 && top < 32 ? rets[top] : 0; }
 void* origA{}; void* origB{};
@@ -191,7 +274,7 @@ void copy_depth(ID3D11DeviceContext* ctx) {
         BVR_LOG("[ac4 dlss] scene depth copy %ux%u fmt %u %s", d.Width, d.Height, unsigned(d.Format), ok ? "created" : "FAILED");
         if (dev) dev->Release();
     }
-    if (depthCopy) { ctx->CopyResource(depthCopy, t); depthThisFrame = true; ++depthCopies; }
+    if (depthCopy) { ctx->CopyResource(depthCopy, t); bvr::ac4::fx::redz_dlss_depth(ctx, depthCopy); depthThisFrame = true; ++depthCopies; }   // REDZ 2
     t->Release();
 }
 bool is_backbuffer(ID3D11RenderTargetView* rtv) {
@@ -202,7 +285,18 @@ bool sheetIsBound{};
 // alpha over the opaque scene): every draw onto the sheet gets Batman City's alpha-corrected variant of its blend state
 // (gfx_hud::capture_blend: alpha accumulates as coverage), the game's own state goes back after the draw.
 ID3D11BlendState* savedBlend{}; FLOAT savedFactor[4]{}; UINT savedMask{}; bool blendSwapped{}; std::atomic<bool> uiAlpha{true}; std::atomic<unsigned> blendSwaps{};
+// OFXRMK-4 (2026-11-29): the 4-16 whole-frame UI escapes under OFXR (all right eye, all through hooked functions, no new variant at UI
+// steps) fit one cause: sheetIsBound is ONE flag for the process, and every OMSetRenderTargets cleared it - including OFXR's own binds
+// from ITS thread mid-UI (it restores the game's targets afterwards, so the game's next pieces still land on the sheet, but our draw taps
+// no longer see "UI" = markers stay flat on the sheet). Only the thread that bound the sheet clears the flag; other threads' binds are
+// counted and passed through untouched.
+DWORD sheetThread = 0; std::atomic<unsigned> foreignBinds{};
 bool setrt_tap(ID3D11DeviceContext* ctx, unsigned n, ID3D11RenderTargetView** rtvs, ID3D11DepthStencilView** dsv) {
+    if (sheetIsBound && sheetThread && GetCurrentThreadId() != sheetThread) {
+        const unsigned k = foreignBinds.fetch_add(1);
+        if (k < 20) BVR_LOG("[ac4 hud] OFXRMK-4: a render-target bind from another thread (%lu) while the HUD sheet is bound (UI thread %lu, eye %d) - ignored for the sheet", GetCurrentThreadId(), sheetThread, ::bvr::aa::native::render_eye());
+        return false;
+    }
     sheetIsBound = false;
     if (depth <= 0 && n >= 1 && is_backbuffer(rtvs[0])) { copy_depth(ctx); return false; }
     if (depth > 0 && n >= 1 && *dsv && !depthThisFrame) { unsigned w{}, h{}; if (is_final_target(rtvs[0], w, h)) { remember_depth(*dsv); copy_depth(ctx); } }
@@ -225,7 +319,7 @@ bool setrt_tap(ID3D11DeviceContext* ctx, unsigned n, ID3D11RenderTargetView** rt
         clearedThisFrame = true; const float z[4]{};
         ctx->ClearRenderTargetView(sheetRtv, z); ctx->ClearDepthStencilView(sheetDsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
     }
-    rtvs[0] = sheetRtv; if (*dsv) *dsv = sheetDsv; usedThisFrame = true; ++subs; sheetIsBound = true;
+    rtvs[0] = sheetRtv; if (*dsv) *dsv = sheetDsv; usedThisFrame = true; ++subs; sheetIsBound = true; sheetThread = GetCurrentThreadId();
     uiCtx = ctx; sheetBound = true; if (wide) set_sheet_viewport(ctx);
     if (vpTrace.fetch_sub(1) > 0) { D3D11_VIEWPORT cur{}; UINT nv = 1; ctx->RSGetViewports(&nv, &cur); D3D11_RECT sc{}; UINT ns = 1; ctx->RSGetScissorRects(&ns, &sc); BVR_LOG("[ac4 hud] sheet bound %ux%u: viewport now %.0fx%.0f, scissor %u: %ld,%ld-%ld,%ld", sheetW, sheetH, cur.Width, cur.Height, ns, sc.left, sc.top, sc.right, sc.bottom); }
     return true;
@@ -263,7 +357,12 @@ ID3D11Texture2D* provider(ID3D11DeviceContext* ctx) {
 bool capture_eye(ID3D11DeviceContext* ctx, int eye, ID3D11Texture2D* dst, ID3D11Texture2D* bb);
 bool hold_left(ID3D11DeviceContext* ctx, ID3D11Texture2D* dst, ID3D11Texture2D* bb);
 void finish_left(ID3D11DeviceContext* ctx, ID3D11Texture2D* dst);
-bool ui_bound() { return sheetIsBound; }
+// OFXRMK-5 (2026-11-29, JJ after OFXRMK-4: markers no longer jump, but "the existing HUD elements on the HUD sheet started flickering
+// yellow where presumably the alpha channel is"): with the flag kept on during OFXR's own binds, OFXR's draws from ITS thread were taken
+// for UI draws (alpha-corrected blend swap, marker matching, counting). Every sheet decision now also requires the sheet's own thread.
+bool on_sheet_thread() { return sheetThread && GetCurrentThreadId() == sheetThread; }
+bool ui_bound() { return sheetIsBound && on_sheet_thread(); }
+void note_ui_draw() { if (sheetIsBound && on_sheet_thread()) uiDrawsThisFrame.fetch_add(1, std::memory_order_relaxed); }
 // MENUSHEET v3 (2026-11-25, JJ: in the pause screen "the mouse cursor and some text down the bottom, saying resume simulation, simulation
 // paused ... are moving around with my head"): menu pieces drawn OUTSIDE the UI scope (cursor, status line) stayed in the eye picture.
 // ac4_fx sends every menu-shader draw onto the final eye target here while a menu is up; it is drawn on the sheet instead.
@@ -294,12 +393,12 @@ ID3D11RenderTargetView* final_rtv(ID3D11DeviceContext* ctx) {
     dev->CreateRenderTargetView(finalRes, nullptr, &finalRtv); dev->Release(); finalRtvRes = finalRes; return finalRtv;
 }
 void pre_draw(ID3D11DeviceContext* ctx) {
-    if (!sheetIsBound || !uiAlpha.load(std::memory_order_relaxed) || blendSwapped) return;
+    if (!sheetIsBound || !on_sheet_thread() || !uiAlpha.load(std::memory_order_relaxed) || blendSwapped) return;
     ID3D11BlendState* v = bvr::gfx_hud::capture_blend(ctx); if (!v) return;
     ctx->OMGetBlendState(&savedBlend, savedFactor, &savedMask); ctx->OMSetBlendState(v, savedFactor, savedMask); blendSwapped = true; ++blendSwaps;
 }
 void post_draw(ID3D11DeviceContext* ctx) {
-    if (!blendSwapped) return; blendSwapped = false;
+    if (!blendSwapped || !on_sheet_thread()) return; blendSwapped = false;   // OFXRMK-5: only the draw that swapped restores
     ctx->OMSetBlendState(savedBlend, savedFactor, savedMask); if (savedBlend) { savedBlend->Release(); savedBlend = nullptr; }
 }
 bool install() {
@@ -310,6 +409,12 @@ bool install() {
     if (MH_CreateHook(reinterpret_cast<void*>(va(kUiDrawA)), reinterpret_cast<void*>(&enterA), &origA) != MH_OK ||
         MH_CreateHook(reinterpret_cast<void*>(va(kUiDrawB)), reinterpret_cast<void*>(&enterB), &origB) != MH_OK) { BVR_LOG("[ac4 hud] hooks FAILED"); return false; }
     MH_QueueEnableHook(reinterpret_cast<void*>(va(kUiDrawA))); MH_QueueEnableHook(reinterpret_cast<void*>(va(kUiDrawB)));
+    {   // OWNERLINK: widget projection 0x1123600 (prologue push ebx; mov ebx,esp; sub esp,8; and esp,-16)
+        static const unsigned char sw[] = {0x53, 0x8b, 0xdc, 0x83, 0xec, 0x08, 0x83, 0xe4, 0xf0};
+        const bool ok = sig(va(0x1123600), sw, sizeof sw) && MH_CreateHook(reinterpret_cast<void*>(va(0x1123600)), reinterpret_cast<void*>(&wproj_h), reinterpret_cast<void**>(&wprojO)) == MH_OK;
+        if (ok) MH_QueueEnableHook(reinterpret_cast<void*>(va(0x1123600)));
+        BVR_LOG("[ac4 hud] OWNERLINK widget projection 0x1123600 %s", ok ? "hooked" : "NOT hooked (signature)");
+    }
     if (MH_ApplyQueued() != MH_OK) return false;
     // The core's legacy gameswf HUD lane (BioShock) classifies by "draws after the tonemap on the same target" and, armed on
     // stereo frames, grabbed AC4's gameplay HUD at draw time (before this sheet) plus scene-sampling post draws = the dark
@@ -365,6 +470,27 @@ void on_present(IDXGISwapChain* sc) {
     depthReady = depthThisFrame; depthThisFrame = false; finalSeenThisFrame = false;
     if (!immCtx && sc) { ID3D11Device* dv = nullptr; if (SUCCEEDED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dv)))) { dv->GetImmediateContext(&immCtx); dv->Release(); } }
     if (usedThisFrame) ++sheetFrames;
+    {   // UIGAP: the sheet was used but our draw hooks saw none (or far fewer than usual) of its draws
+        const unsigned dn = uiDrawsThisFrame.exchange(0, std::memory_order_relaxed);
+        if (usedThisFrame) {
+            const bool gap = dn == 0, low = !gap && uiDrawAvg > 20.f && dn < uiDrawAvg * 0.5f;
+            if (gap) {   // OFXRMK-2 (2026-11-29): whole-frame escapes happen ONLY with OFXR (41 vs 0 in 7 sessions without). Log each one
+                // (first 150) with the drawing route live at that moment: the immediate context's Draw / DrawIndexed / DrawIndexedInstanced
+                // table entries and the context the UI step bound the sheet on (compare with the HOOKWATCH / CTXTWIN addresses).
+                static unsigned noneLogged = 0;
+                if (noneLogged++ < 150) {
+                    void** vt = immCtx ? *reinterpret_cast<void***>(immCtx) : nullptr;
+                    void** uvt = uiCtx ? *reinterpret_cast<void***>(uiCtx) : nullptr;
+                    BVR_LOG("[ac4 hud] OFXRMK none #%u eye %d tid %lu | imm %p [12] %p [13] %p [20] %p | ui ctx %p%s [12] %p",
+                            noneLogged, ::bvr::aa::native::render_eye(), GetCurrentThreadId(), (void*)immCtx, vt ? vt[12] : nullptr, vt ? vt[13] : nullptr, vt ? vt[20] : nullptr,
+                            (void*)uiCtx, uiCtx == immCtx ? " (= imm)" : " (OTHER)", uvt ? uvt[12] : nullptr);
+                }
+            }
+            if (gap || low) { const unsigned k = (gap ? uiGapFrames : uiLowFrames).fetch_add(1);
+                if (uiGapFrames.load() + uiLowFrames.load() <= 40) BVR_LOG("[ac4 hud] UIGAP: %s - sheet used, our draw hooks saw %u UI draws (usual %.0f), eye %d (#%u)", gap ? "NO draws" : "few draws", dn, uiDrawAvg, ::bvr::aa::native::render_eye(), k + 1); }
+            else uiDrawAvg = uiDrawAvg ? uiDrawAvg * 0.98f + dn * 0.02f : float(dn);
+        }
+    }
     {   // UIPASSES (2026-11-27, marker flicker + minimap brighter at the same moment): presents whose frame ran the UI step more than
         // once (the sheet drawn twice = translucent pieces brighter) are logged (first 20, then a count per status).
         static unsigned lastScopes = 0; static ULONGLONG at = 0; const unsigned sc = scopes.load(), d = sc - lastScopes; lastScopes = sc;
@@ -373,6 +499,12 @@ void on_present(IDXGISwapChain* sc) {
     usedLastFrame = usedThisFrame; usedThisFrame = false; clearedThisFrame = false;
 }
 bool command(const char* a) {
+    if (!_strnicmp(a, "ownertrace", 10)) { int n = atoi(a + 10); ownerTrace = n > 0 ? (n < 2000 ? n : 2000) : 200;
+        BVR_LOG("[ac4 hud] OWNERTRACE armed for %d UI draw entries; widgets seen %u (ring 128)", ownerTrace.load(), widgetN.load());
+        AcquireSRWLockShared(&widgetLock); const unsigned wn = widgetN.load() < 128 ? widgetN.load() : 128;
+        for (unsigned k = 0; k < wn && k < 24; ++k) { const Widget& x = widgets[(widgetSeq - 1 - k) % 128];
+            BVR_LOG("[ac4 hud] OWNERLINK widget %08X handle %08X caller %08X xy %.3f %.3f behind %d on %d", unsigned(x.w), unsigned(x.h), unsigned(x.ret), x.xy[0], x.xy[1], int(x.behind), int(x.on)); }
+        ReleaseSRWLockShared(&widgetLock); return true; }
     if (!_stricmp(a, "menusheet on") || !_stricmp(a, "menusheet off")) { menuSheet = !_stricmp(a, "menusheet on"); bvr::aa::native::set_menu_sheet(menuSheet.load());
         wchar_t ini[MAX_PATH]; swprintf_s(ini, L"%s\\ac4vr.ini", bvr::log::data_dir()); WritePrivateProfileStringW(L"AC4VR", L"MenuSheet", menuSheet ? L"1" : L"0", ini);
         BVR_LOG("[ac4 hud] MENUSHEET %s", menuSheet.load() ? "on: pause / map pieces on the sharp floating panel" : "off: pause / map pieces in the 3D picture"); return true; }
@@ -396,8 +528,15 @@ bool command(const char* a) {
     if (!_stricmp(a, "off")) { enabled = false; BVR_LOG("[ac4 hud] sheet off (HUD stays in the eye pictures)"); return true; }
     return false;
 }
-void status() { BVR_LOG("[ac4 hud] MENUEYES %u: menu binds kept in the eyes %u | MENUSHIFT binds shifted %u (last %.1f, %.1f px)", unsigned(menuEyes.load()), menuEyeBinds.load(), menuShifts.load(), mdx, mdy); BVR_LOG("[ac4 hud] enabled %u substitutions %u frames with HUD %u other binds in UI %u | depth copies %u | sheet %ux%u viewport maps %u stencil mirrors %u blend swaps %u", unsigned(enabled.load()), subs.load(), sheetFrames.load(), otherBinds.load(), depthCopies.load(), sheetW, sheetH, viewportMaps.load(), dsvMirrors.load(), blendSwaps.load()); }
+void status() { BVR_LOG("[ac4 hud] MENUEYES %u: menu binds kept in the eyes %u | MENUSHIFT binds shifted %u (last %.1f, %.1f px)", unsigned(menuEyes.load()), menuEyeBinds.load(), menuShifts.load(), mdx, mdy); BVR_LOG("[ac4 hud] enabled %u substitutions %u frames with HUD %u (UIGAP none %u few %u, usual %.0f draws) other binds in UI %u | depth copies %u | sheet %ux%u viewport maps %u stencil mirrors %u blend swaps %u", unsigned(enabled.load()), subs.load(), sheetFrames.load(), uiGapFrames.load(), uiLowFrames.load(), uiDrawAvg, otherBinds.load(), depthCopies.load(), sheetW, sheetH, viewportMaps.load(), dsvMirrors.load(), blendSwaps.load()); }
 ID3D11Texture2D* sheet_texture() { return usedLastFrame ? sheet : nullptr; }
+void release_backbuffer_refs() {
+    unsigned n = 0;
+    if (finalRtv) { finalRtv->Release(); finalRtv = nullptr; finalRtvRes = nullptr; ++n; }
+    if (finalRes) { finalRes->Release(); finalRes = nullptr; ++n; }
+    if (backbuffer) { backbuffer->Release(); backbuffer = nullptr; ++n; }
+    BVR_LOG("[ac4 hud] WINLIVE: %u back-buffer reference(s) dropped for the game's resize", n);
+}
 // Raw RGBA of the sheet (alpha included; the BMP writer drops it): <path> = 8-byte header (w, h) + w*h*4 bytes.
 bool save_raw(ID3D11DeviceContext* ctx, const wchar_t* path) {
     if (!sheet || !ctx) return false;

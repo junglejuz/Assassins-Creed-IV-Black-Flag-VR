@@ -269,6 +269,7 @@ struct StereoPose {
 };
 bool get_stereo_pose(StereoPose& out);
 // LOAD3D (ACBVR): loads shown in stereo from consecutive (alternate-eye) frames; option, loads only.
+void set_engine_loading(bool on);   // LOADBOXES v2: the game's own load is running (StartLoadingEvent .. EndLoadingEvent)
 void set_load_stereo(bool on); bool load_stereo(); uint32_t load_stereo_dlss_pairs();   // AC4VR LOADDLSS: load pairs that went through DLSS
 void load_stereo_stats(uint32_t* stashes, uint32_t* pairs, uint32_t* frames, uint32_t* misses);
 // Origins: retrieve both complete eye poses and lenses from the SAME located generation.
@@ -355,6 +356,16 @@ void save_eye_pictures(const wchar_t* dir); // next left + right eye frames -> d
 uint32_t runtime_recenter_count();
 void set_screen_room(bool on);
 // AC4VR WINDOW: stereo on a 16:9 screen hanging in the room (fixed stereo camera, no head turn; see openxr_runtime.cpp).
+void set_window_fast(unsigned w, unsigned h);   // WINDOWFAST: a session started with the 3D screen - its 16:9 screen picture size
+bool window_fast();
+void set_window_fast_live(bool on);   // WINLIVE: the fast screen may be switched off live (the game resizes its picture back)
+// WINDOWHUDEYE (2026-11-28, JJ: the HUD "should be at the depth of the actual screen. At the moment it's floating in front of it"): the
+// gameplay HUD is painted onto the screen inside each eye picture instead of the per-eye HUD quads. Default on.
+void set_window_hud_on_screen(bool on); bool window_hud_on_screen();
+void set_window_head_move(bool on); bool window_head_move();   // WINDOWLEAN: 3D screen view follows head movement, not head turns
+void set_window_hud_gamma(bool on);
+void set_window_hud_single(bool on);
+void set_window_view(float fovDeg, float convM);   // WINDOWVIEW: 3D-screen horizontal view (0 = the screen's own angle) and the distance shown on the screen surface (0 = screen distance)  // WINDOWHUDSINGLE: HUD layer as one quad for both eyes (when not painted on the screen)   // WINDOWHUDGAMMA A/B: blend the HUD in gamma space (default on)
 void set_window_mode(bool on, float distM, float widthM); bool window_mode(); void window_size(float* distM, float* widthM);
 bool screen_room();
 // Development flat preview, using the current views and a common distant plane.
@@ -382,6 +393,8 @@ bool hud_head_locked();
 void get_screen_quad(float* distM, float* widthM);
 void set_screen_quad(float distM, float widthM);
 void set_panel_size(float widthM, float distM);
+// PANELKEEP2 (AC4VR 2026-12-01): the panel is re-placed in front of the head only after it was closed this long (0 = old behaviour).
+void set_panel_keep_ms(uint32_t ms);
 void get_panel_size(float* widthM, float* distM);
 bool asym_fov();
 bool eye_fov_angles(int eye, float out[4]);

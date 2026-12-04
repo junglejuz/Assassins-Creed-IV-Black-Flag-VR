@@ -10,6 +10,7 @@ $v = "$g\version.dll"
 if ((Test-Path $v) -and -not (Select-String -Path $v -Pattern 'ac4vr-proxy' -SimpleMatch -Quiet)) { throw "A foreign version.dll is in the game folder - not overwriting it." }
 Copy-Item "$root\build\Release\version.dll", "$root\build\Release\ac4vr.dll", "$root\build\Release\xinput1_3.dll" $g -Force
 if (Test-Path "$root\build\Release\ac4vr.pdb") { Copy-Item "$root\build\Release\ac4vr.pdb" $g -Force }
+if (Test-Path "$root\build\Release\ac4vr_headaim.dll") { Copy-Item "$root\build\Release\ac4vr_headaim.dll" $g -Force }   # head-aim plugin (reloadable)
 New-Item -ItemType Directory -Force "$g\ac4vr\DLSS" | Out-Null
 if (Test-Path "$root\build64\Release\aa_dlss64.exe") { Copy-Item "$root\build64\Release\*" "$g\ac4vr\DLSS\" -Recurse -Force }
 Copy-Item "$root\build\Release\aa_xr_config32.exe" "$g\ac4vr\" -Force -ErrorAction SilentlyContinue

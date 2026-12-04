@@ -2,6 +2,7 @@
 // heartbeat) and routes `aa ...` commands from %LOCALAPPDATA%\AC4VR\command.txt. Structure from ACBVR's adapter (Asylum
 // lineage); the D3D9 bridge parts are gone - Black Flag renders D3D11 itself and the core Present hook sees its frames.
 #include "game/igame_adapter.h"
+#include <atomic>
 #include "game/ac4/scene.h"
 #include "game/ac4/native_stereo.h"
 #include "game/ac4/dlss.h"
@@ -60,6 +61,7 @@ void capture(IDXGISwapChain* sc) {
             BVR_BUILD_ID, native::present_eye(), native::completed_pairs(), native::rendering_status(), d.Width, d.Height, d.Format, saved, dl, native::world_scale());
         fclose(f);
     }
+    bvr::ac4::fx::dump_hud_pieces(dir);   // MKRING
     vr::save_eye_pictures(dir);
     BVR_LOG("[ac4 capture] source %ux%u saved=%u; eye pair capture armed in %ls", d.Width, d.Height, saved, dir);
 }
@@ -116,17 +118,34 @@ void on_present_inner(IDXGISwapChain* sc);
 void on_present(IDXGISwapChain* sc) {   // PERF: the ledger's "present" span = our Present work (the game's desktop Present follows it)
     const int pe = native::present_eye(); ::bvr::acb::perf::present_enter(pe); on_present_inner(sc); ::bvr::acb::perf::present_exit(pe);
 }
+// DLSSLIVE (2026-12-01, JJ: "Can quality presets be changed live, or do they still need restarts?"): a DLSS mode picked in the panel
+// resizes the game's picture LIVE through WINLIVE (acb_window live_resize, method 3 = refit window + WM_SIZE; 6/6 worked on 11-29) and
+// switches DLSS to the new mode only once the engine really draws the new size (no frame of a mode with the wrong input size).
+// Not live (next start, as before): DLSS on/off, a session that started without DLSS, the big 3D screen (it owns the picture size).
+// `aa dlss live <mode>` = the same from command.txt. Timeout 6 s -> stays at the old mode/size, choice kept for the next start.
+std::atomic<int> liveDlssWant{0}; unsigned liveDlssW{}, liveDlssH{}; ULONGLONG liveDlssAt{};
+void live_dlss_tick() {
+    const int want = liveDlssWant.load(); if (!want) return;
+    unsigned w = 0, h = 0; ::bvr::acb::render_size(w, h);
+    if (w == liveDlssW && h == liveDlssH) { liveDlssWant = 0; dlss::set_mode(want);
+        BVR_LOG("[ac4 dlsslive] the engine draws %ux%u - DLSS now mode %d (%llu ms after the request)", w, h, want, GetTickCount64() - liveDlssAt); return; }
+    if (GetTickCount64() - liveDlssAt > 6000) { liveDlssWant = 0;
+        BVR_LOG("[ac4 dlsslive] FAILED: the engine still draws %ux%u (asked %ux%u) after 6 s - DLSS stays at mode %d; the choice applies at the next start", w, h, liveDlssW, liveDlssH, dlss::mode()); }
+}
 void on_present_inner(IDXGISwapChain* sc) {
     bvr::ac4::bootwatch::note_present();
     bvr::ac4::hud::on_present(sc);
     bvr::ac4::occ::on_present(sc);
     native::on_present(sc);
+    bvr::acb::live_tick(native::present_eye() != 0 && !native::menu_now() && !native::loading());   // WINLIVE
+    live_dlss_tick();   // DLSSLIVE
     const auto now = GetTickCount64();
     static ULONGLONG next = 0;
     static bool wasF2{}; const SHORT keyF2 = GetAsyncKeyState(VK_F2); const bool f2 = (keyF2 & 0x8000) != 0;
     if ((f2 && !wasF2) || (keyF2 & 1)) { DWORD fg{}; GetWindowThreadProcessId(GetForegroundWindow(), &fg); if (fg == GetCurrentProcessId()) captureRequested = true; } wasF2 = f2;
     if (now >= next) { next = now + 5000; native::status(); bvr::ac4::hud::status(); bvr::ac4::fx::status(); bvr::ac4::occ::status(); bvr::ac4::tasks::status(); dlss::status(); window::status(); afw::command("status"); ::bvr::acb::perf::status(); }
     // Capture on a LEFT (or flat) frame so the saved eyes belong to one pair.
+    if (bvr::ac4::fx::auto_capture_due()) { captureRequested = true; BVR_LOG("[ac4 mkauto] capture"); }   // MKAUTO v2
     if (native::load_capture_due()) { captureRequested = true; bvr::ac4::fx::command("trace 4"); native::status(); dlss::status(); }   // LOADREC
     loadhunt_tick();
     if (captureRequested && native::present_eye() <= 0) capture(sc);
@@ -138,6 +157,7 @@ bool ordinary_render_seen() { return true; }
 bool test_options() { return testOptions; }
 
 namespace {
+void store_picture(int mode, int pct); bool live_dlss(int mode);   // DLSSLIVE (defined below)
 bool handle_command(const char* args) {
     if (!_stricmp(args, "capture")) captureRequested = true;
     else if (!_stricmp(args, "capture history")) stereo_history::request_save();
@@ -145,12 +165,16 @@ bool handle_command(const char* args) {
     else if (!_stricmp(args, "native on")) native::select(true);
     else if (!_stricmp(args, "native off")) native::select(false);
     else if (!_strnicmp(args, "dlss mode ", 10)) dlss::set_mode(atoi(args + 10));
+    else if (!_strnicmp(args, "dlss live ", 10)) { const int m = atoi(args + 10); store_picture(m, 100); live_dlss(m); }   // DLSSLIVE
     else if (!_strnicmp(args, "dlss preset ", 12)) dlss::set_preset(atoi(args + 12));
     else if (!_stricmp(args, "dlss reset")) dlss::reset();
+    else if (!_strnicmp(args, "dlss jitter ", 12)) dlss::set_jitter_scale(float(atof(args + 12)));   // JITSCALE (tremble test, not saved)
+    else if (!_strnicmp(args, "dlss mvcheck", 12)) dlss::mvcheck(args[12] ? atoi(args + 12) : 6);   // MVCHECK (SHIPMV-2)
     else if (!_stricmp(args, "dlss overlap on") || !_stricmp(args, "dlss overlap off")) dlss::set_overlap(!_stricmp(args, "dlss overlap on"), false);   // DLSSOVERLAP A/B (not saved)
     else if (!_stricmp(args, "loadhunt")) { huntStep = -1; BVR_LOG("[ac4 loadhunt] armed for the next load (%d groups)", int(sizeof kHunt / sizeof *kHunt)); return true; }
     else if (!_strnicmp(args, "perf", 4) || !_strnicmp(args, "prof", 4)) return ::bvr::acb::perf::command(args);   // PERF ledger / profiler
     else if (!_strnicmp(args, "ac4 ", 4)) return native::command(args + 4);
+    else if (!_strnicmp(args, "window ", 7)) return bvr::acb::live_command(args + 7);   // WINLIVE
     else if (!_strnicmp(args, "afw ", 4)) return afw::command(args + 4);
     else if (!_strnicmp(args, "hud ", 4)) return bvr::ac4::hud::command(args + 4);
     else if (!_strnicmp(args, "fx ", 3)) return bvr::ac4::fx::command(args + 3);
@@ -191,11 +215,23 @@ void store_picture(int mode, int pct) {
     launch_ini_set(L"OutputW", mode ? ow : 0); launch_ini_set(L"OutputH", mode ? oh : 0);
     BVR_LOG("[ac4 panel] picture for next start: DLSS mode %d, %ux%u -> headset %ux%u", mode, w, h, ow, oh);
 }
+// DLSSLIVE: true = the new mode is being applied live (see live_dlss_tick); false = it applies at the next start.
+bool live_dlss(int mode) {
+    if (mode < 1 || mode > 5) return false;
+    if (!dlss::mode()) { BVR_LOG("[ac4 dlsslive] this session started without DLSS - mode %d at the next start", mode); return false; }
+    if (vr::window_mode()) { BVR_LOG("[ac4 dlsslive] the 3D screen owns the picture size - mode %d at the next start", mode); return false; }
+    unsigned w, h; picture_for(mode, 100, w, h); w &= ~1u; h &= ~1u;
+    liveDlssW = w; liveDlssH = h; liveDlssAt = GetTickCount64();
+    ::bvr::acb::set_full_size(w, h);   /* first log 02:25: live_tick restored the old full size 20 ms after the resize */
+    if (!::bvr::acb::live_resize(w, h, 3)) { BVR_LOG("[ac4 dlsslive] live resize refused (%ux%u)", w, h); return false; }
+    liveDlssWant = mode; BVR_LOG("[ac4 dlsslive] mode %d: asking the engine for %ux%u", mode, w, h); return true;
+}
 // The panel (2026-11-26 redesign "Animus Data Card"): layout in ac4_panel_ui.cpp, drawn through this game-side PanelApi.
 struct GamePanel final : ::ac4::panel::PanelApi {
     bool on3d() override { return native::selected(); } void set_on3d(bool v) override { native::select(v); }
     unsigned pairs_per_second() override { return native::pairs_per_second(); }
     void recentre() override { vr::recenter_panel(); native::recenter(); }
+    bool head_aim() override { return native::head_aim(); } void set_head_aim(bool v) override { native::set_head_aim(v); }
     bool level_horizon() override { return native::level_horizon(); } void set_level_horizon(bool v) override { native::set_level_horizon(v); }
     bool load_3d() override { return native::load_3d(); } void set_load_3d(bool v) override { native::set_load_3d(v); }
     float world_scale() override { return native::world_scale(); } void set_world_scale(float v) override { native::set_world_scale(v); }
@@ -203,7 +239,8 @@ struct GamePanel final : ::ac4::panel::PanelApi {
     int dlss_now() override { return dlss::mode(); }
     int dlss_next() override { return std::clamp(ini_int(L"DLSSMode", dlss::mode()), 0, 5); }
     int dlss_last() override { return std::clamp(ini_int(L"DLSSLastMode", 3), 1, 5); }
-    void store_picture(int m, int p) override { if (m) ini_set(L"DLSSLastMode", m); scene::store_picture(m, p); }
+    void store_picture(int m, int p) override { if (m) ini_set(L"DLSSLastMode", m); scene::store_picture(m, p); lastLive = m && dlss::mode() && live_dlss(m); }
+    bool picture_live() override { return lastLive; } bool lastLive = false;
     void picture_for(int m, int p, unsigned& w, unsigned& h) override { scene::picture_for(m, p, w, h); }
     void headset_size(unsigned& w, unsigned& h) override { scene::headset_size(w, h); }
     void render_size(unsigned& w, unsigned& h) override { w = h = 0; bvr::acb::render_size(w, h); }
@@ -212,6 +249,8 @@ struct GamePanel final : ::ac4::panel::PanelApi {
     bool afw() override { return afw::on(); } void set_afw(bool v) override { afw::set_on(v); }
     int afw_mode() override { return afw::mode(); } void set_afw_mode(int v) override { char c[16]; sprintf_s(c, "mode %d", v); afw::command(c); }
     int lens_mode() override { return native::lens_mode(); } void set_lens_mode(int v) override { native::set_lens_mode(v); }
+    bool ofxr_allowed() override { return native::ofxr_allowed(); } void set_ofxr_allowed(bool v) override { native::set_ofxr_allowed(v); }
+    int ofxr_state() override { return native::ofxr_loaded() ? 2 : native::ofxr_allowed_at_start() ? 1 : 0; }
     bool cpu_pin() override { return native::cpu_pin(); } void set_cpu_pin(bool v) override { native::set_cpu_pin(v); } int cpu_pin_kind(unsigned* c) override { return native::cpu_pin_kind(c); }
     void hud(float& d, float& w, float& u) override { vr::get_hud_quad(&d, &w, &u); }
     void set_hud(float d, float w, float u) override { vr::set_hud_quad(d, w, u); ini_set(L"HudWidthCm", int(w * 100 + .5f)); ini_set(L"HudDistanceCm", int(d * 100 + .5f)); ini_set(L"HudHeightCm", int(std::lround(u * 100))); }
@@ -221,6 +260,10 @@ struct GamePanel final : ::ac4::panel::PanelApi {
     float menu_zoom() override { return native::menu_zoom(); } void set_menu_zoom(float z) override { native::set_menu_zoom(z); }
     bool window_on() override { return vr::window_mode(); } void window_size(float& d, float& w) override { vr::window_size(&d, &w); }
     void set_window(bool on, float d, float w) override { char c[64]; std::snprintf(c, sizeof c, "window %s %.2f %.2f", on ? "on" : "off", d, w); native::command(c); }
+    bool window_game_view() override { return bvr::acb::window_game_view(); }
+    void set_window_game_view(bool v) override { bvr::acb::live_command(v ? "view 71.5 0" : "view 0 0"); }
+    bool window_head_move() override { return vr::window_head_move(); }
+    void set_window_head_move(bool v) override { bvr::acb::live_command(v ? "headmove on" : "headmove off"); }
     float turn_margin() override { return native::turn_margin(); } void set_turn_margin(float v) override { native::set_turn_margin(v); }
     void save_pictures() override { captureRequested = true; } void save_history() override { stereo_history::request_save(); }
     const char* build_id() override { return BVR_BUILD_ID; }

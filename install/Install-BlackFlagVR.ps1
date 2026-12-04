@@ -135,7 +135,7 @@ if (-not $laa) {
     [IO.File]::WriteAllBytes($exePath, $exeBytes)
     Say '  AC4BFSP.exe may now use 4 GB of memory (original kept in BlackFlagVR_backup).'
 }
-$files = @('version.dll', 'ac4vr.dll', 'xinput1_3.dll', "Assassin's Creed IV Black Flag VR.bat",
+$files = @('version.dll', 'ac4vr.dll', 'ac4vr_headaim.dll', 'xinput1_3.dll', "Assassin's Creed IV Black Flag VR.bat",
            "Assassin's Creed IV Black Flag VR (SteamVR).bat", 'Uninstall-BlackFlagVR.bat', 'Uninstall-BlackFlagVR.ps1')
 foreach ($f in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $Here $f))) { Fail "$f is missing from the download. Unpack the whole zip and run the installer from there." }

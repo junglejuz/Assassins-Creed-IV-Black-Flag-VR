@@ -309,33 +309,78 @@ thread_local bool t_menuPoll = false;
 // click is held back for kChordWaitMs: if the other stick joins, it was the menu gesture and
 // both stay hidden until released; if not, the click goes through late (a tap released inside
 // the wait is replayed afterwards, so quick taps are never lost). Pad 0 only; game reads only.
-constexpr uint64_t kChordWaitMs = 120, kChordReplayMs = 100;
+constexpr uint64_t kChordReplayMs = 100;
+// CHORDLOG (AC4VR 2026-12-01, JJ: the both-sticks gesture "is still triggering eagle vision" after CHORDLATCH): the game reads the pad
+// through the hooked xinput1_4 (log "slot calls 0", block lane 1 hook) = this filter DOES run while the panel blocks, so the latch at the
+// block's end may not be the leak. Suspect: the two thumbs land MORE than the wait apart, so the first click passes alone. Live switches:
+// `vrinput chordwait <ms>` (CHORDHOLD 180), `vrinput chordlatch on|off` (CHORDLATCH), `vrinput chordquiet <ms>` (after the panel
+// closes, stick clicks stay hidden that long). Every lone click that reaches the game, and every chord, is logged with its timing.
+std::atomic<uint32_t> g_chordWaitMs{180};      // AC4VR CHORDHOLD: 180 ms (two thumbs rarely land within 120)
+std::atomic<bool> g_chordLatchOnClose{true};
+std::atomic<uint32_t> g_chordQuietMs{0};
+std::atomic<uint64_t> g_chordQuietUntil{0};
 struct ChordState {
     WORD pending = 0;         // the lone stick click being held back
     uint64_t pendingSince = 0;
     bool latched = false;     // both seen: hide stick clicks until both are released
     WORD replay = 0;          // a held-back tap released early, shown now instead
     uint64_t replayUntil = 0;
+    bool passLogged = false;  // CHORDLOG: this pending click already reported as passed to the game
+    uint64_t lastPassMs = 0;  // CHORDLOG: when a lone click last reached the game
+    WORD lastPass = 0;
 };
 ChordState g_chord;
 std::mutex g_chordMutex;
+// CHORDLANE (AC4VR 2026-12-05, JJ: "going into the VR panel is still triggering eagle eye vision"): the log had NO CHORDLOG line at all -
+// the game's reads arrive only at the block-lane hooks on the system XInput DLLs (block-lane calls 1481 while the panel was open),
+// never at compose_over, so the hold-back never ran. It now runs in block_only too; a read that also passes compose_over (proxy ->
+// system DLL) is filtered once: block_only marks the thread, compose_over skips and clears the mark.
+thread_local bool t_chordFiltered = false;
+std::atomic<uint32_t> g_chordLaneRuns{0};
 
 void stick_chord_filter(WORD& buttons, uint64_t now) {
     const WORD kBoth = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
     std::lock_guard<std::mutex> lk(g_chordMutex);
     ChordState& c = g_chord;
     const WORD thumbs = buttons & kBoth;
+    const uint64_t waitMs = g_chordWaitMs.load(std::memory_order_relaxed);
+    if (thumbs == kBoth && !c.latched) {
+        // CHORDLOG: a chord formed. If one stick already reached the game alone shortly before, that click leaked.
+        const uint64_t first = c.pending ? c.pendingSince : 0;
+        if (c.lastPassMs && now - c.lastPassMs < 1500)
+            BVR_LOG("input: CHORDLOG LEAK - %s stick click reached the game alone, second stick came %llu ms after it (wait %u ms)",
+                    c.lastPass == XINPUT_GAMEPAD_LEFT_THUMB ? "left" : "right",
+                    static_cast<unsigned long long>(now - (first ? first : c.lastPassMs)), static_cast<unsigned>(waitMs));
+        else
+            BVR_LOG("input: CHORDLOG chord - second stick %llu ms after the first, both hidden (wait %u ms)",
+                    static_cast<unsigned long long>(first ? now - first : 0), static_cast<unsigned>(waitMs));
+        c.lastPassMs = 0;
+    }
     if (thumbs == kBoth) { c.latched = true; c.pending = 0; c.replay = 0; }
     if (c.latched) {
         buttons &= ~kBoth;
         if (thumbs == 0) c.latched = false;
         return;
     }
+    if (now < g_chordQuietUntil.load(std::memory_order_relaxed)) {
+        if (thumbs) BVR_LOG("input: CHORDLOG quiet - stick click hidden %llu ms after the panel closed",
+                            static_cast<unsigned long long>(g_chordQuietMs.load() - (g_chordQuietUntil.load() - now)));
+        buttons &= ~kBoth; c.pending = 0; c.replay = 0; return;
+    }
     if (thumbs) {
-        if (!c.pending) { c.pending = thumbs; c.pendingSince = now; }
-        if (now - c.pendingSince < kChordWaitMs) buttons &= ~kBoth; // still deciding
+        if (!c.pending) { c.pending = thumbs; c.pendingSince = now; c.passLogged = false; }
+        if (now - c.pendingSince < waitMs) buttons &= ~kBoth; // still deciding
+        else if (!c.passLogged) {
+            c.passLogged = true; c.lastPassMs = now; c.lastPass = c.pending;
+            BVR_LOG("input: CHORDLOG lone %s stick click passed to the game after %u ms",
+                    c.pending == XINPUT_GAMEPAD_LEFT_THUMB ? "left" : "right", static_cast<unsigned>(waitMs));
+        }
     } else if (c.pending) {
-        if (now - c.pendingSince < kChordWaitMs) { c.replay = c.pending; c.replayUntil = now + kChordReplayMs; }
+        if (now - c.pendingSince < waitMs) {
+            c.replay = c.pending; c.replayUntil = now + kChordReplayMs; c.lastPassMs = now; c.lastPass = c.pending;
+            BVR_LOG("input: CHORDLOG lone %s stick tap (%llu ms) replayed to the game",
+                    c.pending == XINPUT_GAMEPAD_LEFT_THUMB ? "left" : "right", static_cast<unsigned long long>(now - c.pendingSince));
+        }
         c.pending = 0;
     }
     if (c.replay) {
@@ -362,9 +407,12 @@ void compose_over(DWORD userIndex, XINPUT_STATE* xs, DWORD* result) {
         // Both stick clicks together are the menu gesture. The lone-click hold-back now lives at
         // the engine (scene.cpp input_key_detour) where it sees every input lane; here only
         // the finished chord is hidden, as before.
-        const WORD kBoth = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
-        if ((xs->Gamepad.wButtons & kBoth) == kBoth) xs->Gamepad.wButtons &= ~kBoth;
-        (void)&stick_chord_filter;
+        // AC4VR CHORDHOLD (2026-11-29, JJ: "entering the VR panel ... triggers the eagle eye mode"): Black Flag has no engine-side
+        // hold-back (that was Batman's scene.cpp), so the first stick click of the panel gesture reached the game = Eagle Vision.
+        // The lone-click hold-back runs here again for pad 0 (a lone click goes through kChordWaitMs late; quick taps are replayed).
+        if (userIndex == 0) { if (t_chordFiltered) t_chordFiltered = false; else stick_chord_filter(xs->Gamepad.wButtons, GetTickCount64()); }   // CHORDLANE
+        else { const WORD kBoth = XINPUT_GAMEPAD_LEFT_THUMB | XINPUT_GAMEPAD_RIGHT_THUMB;
+               if ((xs->Gamepad.wButtons & kBoth) == kBoth) xs->Gamepad.wButtons &= ~kBoth; }
         if (g_blockGamePad.load(std::memory_order_relaxed) ||
             GetTickCount64() < g_blockUntilMs.load(std::memory_order_relaxed)) {
             const DWORD pkt = xs->dwPacketNumber;
@@ -683,7 +731,13 @@ bool hook_export(HMODULE mod, const char* name, void* detour, Fn* orig) {
 XiGetStateFn g_blk13{}, g_blk14{}, g_blk14Ex{}, g_blk910{}; std::atomic<uint32_t> g_blkCalls{}; std::atomic<bool> g_blkTried{false};
 DWORD block_only(XiGetStateFn orig, DWORD i, XINPUT_STATE* s) {
     g_blkCalls.fetch_add(1, std::memory_order_relaxed);
+    static thread_local int depth = 0; ++depth;   // CHORDLANE: one block-lane hook may call another (GetState -> GetStateEx): filter once
     const DWORD r = orig ? orig(i, s) : ERROR_DEVICE_NOT_CONNECTED;
+    --depth;
+    if (r == ERROR_SUCCESS && s && !t_menuPoll && i == 0 && depth == 0) {   // CHORDLANE: the lone-click hold-back on the route the game really uses
+        stick_chord_filter(s->Gamepad.wButtons, GetTickCount64()); t_chordFiltered = true;
+        if (g_chordLaneRuns.fetch_add(1, std::memory_order_relaxed) == 0) BVR_LOG("input: CHORDLANE - stick-click hold-back running on the game's XInput reads (block lane)");
+    }
     // PANELSTUCK (AC4VR 2026-11-23, JJ: panel "opens, but I can't navigate it and I can't escape out of it"): the panel polls
     // xinput1_4 itself with t_menuPoll set; these hooks zeroed that read too, so neither navigation nor the close chord arrived.
     if (r == ERROR_SUCCESS && s && !t_menuPoll && (g_blockGamePad.load(std::memory_order_relaxed) || GetTickCount64() < g_blockUntilMs.load(std::memory_order_relaxed))) {
@@ -1104,6 +1158,14 @@ void handle_command(const char* args) {
                 m == AmmoMod::Click       ? "CLICK (hold right stick click)"
                 : m == AmmoMod::Thumbrest ? "THUMBREST (rest left thumb)"
                                           : "BOTH (either)");
+    } else if (strcmp(verb, "chordwait") == 0 || strcmp(verb, "chordlatch") == 0 || strcmp(verb, "chordquiet") == 0) {
+        // CHORDLOG live switches (AC4VR 2026-12-01).
+        unsigned v = 0;
+        if (strcmp(verb, "chordwait") == 0 && sscanf_s(rest, "%u", &v) == 1) g_chordWaitMs.store(v < 2000 ? v : 2000);
+        if (strcmp(verb, "chordquiet") == 0 && sscanf_s(rest, "%u", &v) == 1) g_chordQuietMs.store(v < 5000 ? v : 5000);
+        if (strcmp(verb, "chordlatch") == 0) g_chordLatchOnClose.store(strncmp(rest, "off", 3) != 0);
+        BVR_LOG("input: CHORDLOG settings - wait %u ms, latch at panel close %s, quiet after close %u ms",
+                g_chordWaitMs.load(), g_chordLatchOnClose.load() ? "on" : "off", g_chordQuietMs.load());
     } else if (strcmp(verb, "swing") == 0) {
         bvr::input::swing::handle_command(rest); // logs its own echoes
     } else if (strcmp(verb, "sticklog") == 0) {
@@ -1283,6 +1345,15 @@ void set_block_game_pad(bool on) {
         // Closing: hold the block 350 ms more so the buttons that closed the menu (and any
         // still held) never reach the game.
         if (!on) g_blockUntilMs.store(GetTickCount64() + 350, std::memory_order_relaxed);
+        // CHORDLATCH (2026-12-01, JJ: "double stick click is still triggering eagle vision"): the chord filter does not run while the
+        // pad is blocked, so a stick still held when the block ends looked like a NEW single click and leaked after 180 ms. Latch it:
+        // stick clicks stay swallowed until both sticks have been released once.
+        if (!on) {
+            std::lock_guard<std::mutex> lk(g_chordMutex);
+            if (g_chordLatchOnClose.load(std::memory_order_relaxed)) { g_chord.latched = true; g_chord.pending = 0; g_chord.replay = 0; }
+            const uint32_t q = g_chordQuietMs.load(std::memory_order_relaxed);   // counted from the end of the 350 ms block
+            g_chordQuietUntil.store(q ? GetTickCount64() + 350 + q : 0, std::memory_order_relaxed);
+        }
         // D8 (JJ 2026-11-22: navigating the panel "is activating stuff in the game"): which lanes the game read while blocked.
         static uint32_t xiAt{}, diAt{}, callsAt[4]{};
         uint32_t calls[4]; for (int i = 0; i < 4; ++i) calls[i] = g_calls[i].load(std::memory_order_relaxed);

@@ -10,6 +10,8 @@
 #include "core/ui/overlay.h"
 #include "core/util/log.h"
 #include "core/vr/openxr_runtime.h"
+#include "core/hooks/d3d11_hook.h"
+#include "game/ac4/ac4_hud.h"
 #include <imgui.h>
 #include <algorithm>
 #include <atomic>
@@ -21,7 +23,13 @@
 #include <dxgi.h>
 
 namespace {
-unsigned renderW{}, renderH{};
+unsigned renderW{}, renderH{};   // the size the engine is TOLD (GetClientRect / GetWindowRect)
+// WINLIVE (2026-11-28): the size the engine actually draws at = the swapchain's buffers. Starts as the launch size; changes only when a
+// ResizeBuffers on the game swapchain succeeds. Everything else in the mod (stereo lens aspect, HUD sheet, DLSS) reads this one.
+unsigned engineW{}, engineH{};
+unsigned fullW{}, fullH{};                 // the launch picture size for the full view
+unsigned fastRW{}, fastRH{}, fastSW{}, fastSH{}, baseSW{}, baseSH{};   // the fast 3D screen: game picture / screen picture (0 = not a VR launch)
+std::atomic<bool> liveArmed{false}; ULONGLONG liveArmedAt{}; std::atomic<unsigned> liveTries{}, liveOk{}, liveFail{};
 HWND gameWindow{};
 HWND gameWindowForFocus() { return gameWindow; }
 std::atomic<unsigned> actualW{}, actualH{}, queries{};
@@ -218,7 +226,7 @@ HRESULT STDMETHODCALLTYPE resize_target_h(IDXGISwapChain* sc, const DXGI_MODE_DE
 HRESULT STDMETHODCALLTYPE create_swap_h(IUnknown* f, IUnknown* dev, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out) {
     if (d && is_game_window(d->OutputWindow)) {
         BVR_LOG("[ac4 window] game swapchain %ux%u windowed %d -> windowed, %ux%u", d->BufferDesc.Width, d->BufferDesc.Height, d->Windowed, renderW, renderH);
-        d->Windowed = TRUE; if (renderW && renderH) { d->BufferDesc.Width = renderW; d->BufferDesc.Height = renderH; }
+        d->Windowed = TRUE; if (renderW && renderH) { d->BufferDesc.Width = renderW; d->BufferDesc.Height = renderH; engineW = renderW; engineH = renderH; }
         d->Flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
     }
     const HRESULT h = createSwapO(f, dev, d, out);
@@ -249,8 +257,136 @@ bool install_windowed() {
 void launch_ini(wchar_t* out) { GetModuleFileNameW(nullptr, out, MAX_PATH); if (auto* s = wcsrchr(out, L'\\')) s[1] = 0; wcscat_s(out, MAX_PATH, L"ac4vr\\launch.ini"); }
 } // namespace
 
+namespace {
+// WINLIVE resize hooks (core d3d11_hook, inside the ResizeBuffers detour). Only while a live resize of ours is armed: the HUD module
+// drops its back-buffer references (DXGI refuses a resize while any exist - every startup log: 0x887A0001) and the size passed on is
+// the one we told the engine. Outside that the game's own startup resize attempts behave exactly as before.
+bool is_game_swapchain(IDXGISwapChain* sc) { DXGI_SWAP_CHAIN_DESC d{}; return sc && SUCCEEDED(sc->GetDesc(&d)) && is_game_window(d.OutputWindow); }
+void pre_resize(IDXGISwapChain* sc, unsigned& w, unsigned& h) {
+    if (!liveArmed.load() || !is_game_swapchain(sc)) return;
+    if (GetTickCount64() - liveArmedAt > 15000) { liveArmed = false; BVR_LOG("[ac4 window] WINLIVE: armed resize expired (15 s without a game resize)"); return; }
+    ++liveTries; bvr::ac4::hud::release_backbuffer_refs();
+    BVR_LOG("[ac4 window] WINLIVE: game resize %ux%u -> passing %ux%u (try %u)", w, h, renderW, renderH, liveTries.load());
+    w = renderW; h = renderH;
+}
+void post_resize(IDXGISwapChain* sc, unsigned w, unsigned h, long hr) {
+    if (!is_game_swapchain(sc)) return;
+    if (hr >= 0 && w && h) {
+        const unsigned ow = engineW, oh = engineH; engineW = w; engineH = h;
+        if (liveArmed.exchange(false)) ++liveOk;
+        BVR_LOG("[ac4 window] WINLIVE: game picture now %ux%u (was %ux%u) - resize OK #%u", w, h, ow, oh, liveOk.load());
+    } else if (liveArmed.load()) { ++liveFail; BVR_LOG("[ac4 window] WINLIVE: resize to %ux%u FAILED hr=0x%08lX (#%u)", w, h, static_cast<unsigned long>(hr), liveFail.load()); }
+}
+} // namespace
+
 namespace bvr::acb {
-bool render_size(unsigned& w, unsigned& h) { w = renderW; h = renderH; return renderW && renderH; }
+bool render_size(unsigned& w, unsigned& h) { w = engineW ? engineW : renderW; h = engineH ? engineH : renderH; return w && h; }
+// WINLIVE: tell the engine a new picture size and nudge it to re-read it. method bits: 1 = refit the real desktop window (a genuine
+// WM_SIZE from Windows), 2 = post WM_SIZE with the told size, 4 = post WM_EXITSIZEMOVE (the end of a user drag).
+bool live_resize(unsigned w, unsigned h, unsigned method) {
+    w &= ~1u; h &= ~1u; if (w < 256 || h < 144 || w > 8192 || h > 8192 || !gameWindow) return false;
+    if (w == engineW && h == engineH) { renderW = w; renderH = h; BVR_LOG("[ac4 window] WINLIVE: the engine already draws %ux%u - nothing to do", w, h); return true; }   // (WINLIVE-2: arming this never cleared)
+    renderW = w; renderH = h; liveArmedAt = GetTickCount64(); liveArmed = true;
+    BVR_LOG("[ac4 window] WINLIVE: asking the engine for %ux%u (now %ux%u), method %u", w, h, engineW, engineH, method);
+    if (method & 1) fit_desktop(gameWindow);
+    if (method & 2) PostMessageW(gameWindow, WM_SIZE, SIZE_RESTORED, MAKELPARAM(w, h));
+    if (method & 4) PostMessageW(gameWindow, WM_EXITSIZEMOVE, 0, 0);
+    return true;
+}
+bool live_pending() { return liveArmed.load(); }
+// WINLIVE switching. fastWanted = the fast 3D screen should be in use; the runtime's screen textures are armed only once the engine
+// really draws the fast size (a failed resize never shows a squashed picture). MENUFULL: while the screen is on, menus / title / loads
+// get the full-size picture back (sharp) and gameplay the fast one (JJ 2026-11-28: menus and loading "in very low resolution").
+std::atomic<bool> fastWanted{false}, liveOn{false}, menuFull{false}, gameView{true};
+bool window_game_view() { return gameView.load(); } std::atomic<unsigned> liveMethod{3};
+wchar_t* settings_path() { return settings; }
+void save_int(const wchar_t* k, int v) { wchar_t t[16]; swprintf_s(t, L"%d", v); WritePrivateProfileStringW(L"AC4VR", k, t, settings_path()); }
+void live_load_settings() {
+    liveOn = GetPrivateProfileIntW(L"AC4VR", L"WindowLive", 1, settings_path()) != 0;
+    menuFull = GetPrivateProfileIntW(L"AC4VR", L"WindowMenuFull", 0, settings_path()) != 0;
+    const unsigned m = GetPrivateProfileIntW(L"AC4VR", L"WindowLiveMethod", 3, settings_path()); liveMethod = m >= 1 && m <= 7 ? m : 3;
+    vr::set_window_fast_live(liveOn.load());
+    // HUDSHARP (JJ 2026-11-29 "use 2"): the HUD as one layer for both eyes is the default in 3D-screen mode
+    vr::set_window_hud_on_screen(GetPrivateProfileIntW(L"AC4VR", L"WindowHudOnScreen", 0, settings_path()) != 0);
+    vr::set_window_hud_single(GetPrivateProfileIntW(L"AC4VR", L"WindowHudSingle", 1, settings_path()) != 0);
+    vr::set_window_head_move(GetPrivateProfileIntW(L"AC4VR", L"WindowHeadMove", 1, settings_path()) != 0);   // WINDOWLEAN (on by default, JJ 2026-12-05)
+    {   // WINDOWVIEW default = the game's own 71.5 deg (JJ 2026-11-29 A/B: "definitely better" than the true-window angle)
+        // JJ 2026-11-29: "get rid of the option ... just stick with the wide one" - always the game's view at start (the panel choice
+        // is gone; `aa window view` stays a test command for this session only)
+        const float fv = 71.5f;
+        vr::set_window_view(fv, GetPrivateProfileIntW(L"AC4VR", L"WindowConvCm", 0, settings_path()) * .01f); gameView = fv > 10.f; }
+}
+bool live_on() { return liveOn.load() && fastRW; }
+bool engine_is(unsigned w, unsigned h) { return engineW == w && engineH == h; }
+void want_size(bool fast) {
+    const unsigned w = fast ? fastRW : fullW, h = fast ? fastRH : fullH;
+    if (!w || engine_is(w, h) || liveArmed.load()) return;
+    if (!fast && vr::window_fast()) vr::set_window_fast(0, 0);   // the screen textures go first: the picture is about to grow
+    live_resize(w, h, liveMethod.load());
+}
+// The 3D screen was switched on / off (panel or `aa ac4 window`).
+void window_screen_changed(bool on) {
+    if (!live_on()) return;
+    fastWanted = on;
+    if (!on && vr::window_fast()) vr::set_window_fast(0, 0);
+    want_size(on);
+}
+void live_tick(bool gameplay3d) {   // Present thread, every frame
+    static ULONGLONG stateSince = 0; static bool lastPlay = true;
+    const ULONGLONG now = GetTickCount64();
+    if (gameplay3d != lastPlay) { lastPlay = gameplay3d; stateSince = now; }
+    if (liveArmed.load() && now - liveArmedAt > 15000) { liveArmed = false; ++liveFail; BVR_LOG("[ac4 window] WINLIVE: no game resize within 15 s - request dropped"); }
+    if (!live_on() || liveArmed.load()) return;
+    const bool screen = vr::window_mode();
+    bool fast = fastWanted.load() && screen;
+    if (fast && menuFull.load()) {   // full size after 0.4 s of menu / load, fast after 1.5 s of gameplay (submenu flicker: MENUKEEP)
+        const bool settled = now - stateSince > (gameplay3d ? 1500u : 400u);
+        const bool engineFast = engine_is(fastRW, fastRH);
+        fast = settled ? gameplay3d : engineFast;
+    }
+    if (fast && engine_is(fastRW, fastRH) && !vr::window_fast()) vr::set_window_fast(fastSW, fastSH);
+    want_size(fast);
+}
+bool live_command(const char* a) {   // `aa window ...`
+    unsigned w = 0, h = 0, m = 0;
+    if (sscanf_s(a, "size %u %u %u", &w, &h, &m) >= 2) { liveOn = false; vr::set_window_fast_live(true); return live_resize(w, h, m ? m : liveMethod.load()); }   // raw test: the automatic switching pauses
+    if (sscanf_s(a, "fastsize %u %u", &w, &h) == 2) {   // HUDSHARP test: a bigger fast game picture, live (must come before "fast")
+        w &= ~1u; h &= ~1u; if (w < 640 || h < 360 || w > 4096 || h > 4096) return false;
+        fastRW = w; fastRH = h; fastSW = std::max(baseSW, w); fastSH = std::max(baseSH, h);   // DLSS never outputs less than its input (status -6); back to the base when smaller
+        BVR_LOG("[ac4 window] HUDSHARP: fast game picture %ux%u, screen picture %ux%u", fastRW, fastRH, fastSW, fastSH);
+        if (vr::window_fast()) vr::set_window_fast(0, 0);   // live_tick re-arms once the engine draws the new size
+        if (fastWanted.load() && vr::window_mode()) live_resize(fastRW, fastRH, liveMethod.load());
+        return true;
+    }
+    if (!_stricmp(a, "hud single") || !_stricmp(a, "hud pair")) {   // WINDOWHUDSINGLE A/B: the HUD as a layer again (one for both eyes / per-eye pair)
+        const bool s = !_stricmp(a, "hud single"); vr::set_window_hud_on_screen(false); vr::set_window_hud_single(s); save_int(L"WindowHudOnScreen", 0); save_int(L"WindowHudSingle", s ? 1 : 0); return true; }
+    if (!_strnicmp(a, "full", 4)) { m = unsigned(atoi(a + 4)); if (vr::window_fast()) vr::set_window_fast(0, 0); return live_resize(fullW, fullH, m ? m : liveMethod.load()); }
+    if (!_strnicmp(a, "fast", 4)) { m = unsigned(atoi(a + 4)); if (!fastRW) return false; return live_resize(fastRW, fastRH, m ? m : liveMethod.load()); }
+    if (!_strnicmp(a, "arm", 3)) { if (!fastRW) return false; vr::set_window_fast(fastSW, fastSH); return true; }   // screen textures on (after a manual `fast`)
+    if (!_strnicmp(a, "method ", 7)) { m = unsigned(atoi(a + 7)); if (m < 1 || m > 7) return false; liveMethod = m; save_int(L"WindowLiveMethod", int(m)); BVR_LOG("[ac4 window] WINLIVE method %u", m); return true; }
+    if (!_stricmp(a, "live on") || !_stricmp(a, "live off")) { liveOn = !_stricmp(a, "live on"); save_int(L"WindowLive", liveOn ? 1 : 0); vr::set_window_fast_live(liveOn.load());
+        if (liveOn) fastWanted = vr::window_mode();
+        BVR_LOG("[ac4 window] WINLIVE %s", liveOn.load() ? "on: the 3D screen switches the fast picture in and out live" : "off: the fast picture only from a start with the screen on"); return true; }
+    if (!_stricmp(a, "menufull on") || !_stricmp(a, "menufull off")) { menuFull = !_stricmp(a, "menufull on"); save_int(L"WindowMenuFull", menuFull ? 1 : 0);
+        BVR_LOG("[ac4 window] MENUFULL %s", menuFull.load() ? "on: menus / loads at full size, gameplay fast" : "off"); return true; }
+    if (!_stricmp(a, "hud screen") || !_stricmp(a, "hud quad")) { const bool s = !_stricmp(a, "hud screen"); vr::set_window_hud_on_screen(s); save_int(L"WindowHudOnScreen", s ? 1 : 0); return true; }
+    if (!_stricmp(a, "hud gamma on") || !_stricmp(a, "hud gamma off")) { vr::set_window_hud_gamma(!_stricmp(a, "hud gamma on")); return true; }   // WINDOWHUDGAMMA A/B
+    {   // WINDOWVIEW: `aa window view <horizontal deg, 0 = the screen's own> [<metres on the screen surface, 0 = screen distance>]` (saved)
+        float fv = -1.f, cv = 0.f;
+        if (sscanf_s(a, "view %f %f", &fv, &cv) >= 1 && fv >= 0.f && fv < 150.f && cv >= 0.f && cv < 100.f) {
+            vr::set_window_view(fv, cv); gameView = fv > 10.f; save_int(L"WindowFovX10", int(fv * 10.f + .5f)); save_int(L"WindowConvCm", int(cv * 100.f + .5f)); return true; }
+    }
+    if (!_stricmp(a, "headmove on") || !_stricmp(a, "headmove off")) { const bool on = !_stricmp(a, "headmove on"); vr::set_window_head_move(on); save_int(L"WindowHeadMove", on ? 1 : 0); return true; }   // WINDOWLEAN
+    if (!_stricmp(a, "status")) { live_status(); return true; }
+    return false;
+}
+bool full_size(unsigned& w, unsigned& h) { w = fullW; h = fullH; return w && h; }
+void set_full_size(unsigned w, unsigned h) { if (w >= 256 && h >= 144) { fullW = w & ~1u; fullH = h & ~1u; BVR_LOG("[ac4 window] full (no 3D screen) picture size now %ux%u (DLSSLIVE)", fullW, fullH); } }
+bool fast_size(unsigned& rw, unsigned& rh, unsigned& sw, unsigned& sh) { rw = fastRW; rh = fastRH; sw = fastSW; sh = fastSH; return rw && sw; }
+void live_status() {
+    BVR_LOG("[ac4 window] WINLIVE: engine draws %ux%u, told %ux%u, full %ux%u, fast %ux%u -> screen %ux%u; resizes ok %u failed %u tried %u%s",
+            engineW, engineH, renderW, renderH, fullW, fullH, fastRW, fastRH, fastSW, fastSH, liveOk.load(), liveFail.load(), liveTries.load(), liveArmed.load() ? " (armed)" : "");
+}
 unsigned outW{}, outH{};
 bool output_size(unsigned& w, unsigned& h) { w = outW; h = outH; return outW && outH; }
 bool set_render_size(unsigned w, unsigned h) {
@@ -279,6 +415,30 @@ bool install() {
       // midsession); without OutputW they are the launch render size, so later live size changes are scaled into them.
       bvr::acb::outW = (ow >= 512 && oh >= 512 && ow <= 8192 && oh <= 8192) ? ow : renderW; bvr::acb::outH = (ow >= 512 && oh >= 512 && ow <= 8192 && oh <= 8192) ? oh : renderH;
       vr::set_output_size(bvr::acb::outW, bvr::acb::outH); BVR_LOG("[ac4 window] headset images %ux%u (game picture %ux%u)", bvr::acb::outW, bvr::acb::outH, renderW, renderH); }
+    // WINDOWFAST (2026-11-27, JJ: the 3D screen should run much faster): started with the 3D screen on (ac4vr.ini Window=1, VR launch) ->
+    // the screen's pixel width at headset sharpness = headset width x (screen width / distance) / eye tangent span; the game picture is
+    // that x the launcher's DLSS share (render / headset), 16:9. DLSS then reconstructs straight to the screen picture.
+    fullW = renderW; fullH = renderH;
+    // WINLIVE: the fast sizes are worked out for every VR launch (the screen may be switched on later); used at start only if Window=1.
+    if (GetPrivateProfileIntW(L"AC4VR", L"VR", 0, ini) == 1 && GetPrivateProfileIntW(L"AC4VR", L"WindowFast", 1, settings) != 0) {
+        const float dist = std::max(50, int(GetPrivateProfileIntW(L"AC4VR", L"WindowDist", 300, settings))) * .01f, width = std::max(30, int(GetPrivateProfileIntW(L"AC4VR", L"WindowWidth", 430, settings))) * .01f;
+        const int spanK = int(GetPrivateProfileIntW(L"AC4VR", L"EyeTanSpan", 0, settings)); const float span = spanK > 800 && spanK < 8000 ? spanK * .001f : 2.4f;
+        const float share = float(renderW) / float(bvr::acb::outW);
+        unsigned sw = unsigned(std::clamp(bvr::acb::outW * (width / dist) / span, 640.f, bvr::acb::outW * 1.25f)) & ~1u, sh = unsigned(sw * 9.f / 16.f) & ~1u;
+        unsigned rw = unsigned(std::max(800.f, sw * share)) & ~1u, rh = unsigned(rw * 9.f / 16.f) & ~1u;   // 800 x 450 floor (engine minimum unknown)
+        // HUDSHARP (JJ 2026-11-29 A/B "use 2"): the game picture = the screen picture by default (the HUD is drawn at the game picture's
+        // size; 914x514 was soft, 1372x772 sharp at ~the same pairs/s). ini WindowFastShare=1 = the old DLSS-share size.
+        if (GetPrivateProfileIntW(L"AC4VR", L"WindowFastShare", 0, settings) == 0) { rw = sw; rh = sh; }
+        if (rw > sw) { sw = rw; sh = rh; }   // DLSS never reconstructs to a smaller picture than its input
+        fastRW = rw; fastRH = rh; fastSW = sw; fastSH = sh; baseSW = sw; baseSH = sh;
+        if (GetPrivateProfileIntW(L"AC4VR", L"Window", 0, settings) != 0) {
+            BVR_LOG("[ac4 window] WINDOWFAST: started with the 3D screen (%.2f m wide at %.2f m, eye span %.3f%s): screen picture %ux%u, game picture %ux%u (was %ux%u)",
+                    width, dist, span, spanK ? "" : " default", sw, sh, rw, rh, renderW, renderH);
+            renderW = rw; renderH = rh; vr::set_window_fast(sw, sh); bvr::acb::fastWanted = true;
+        } else BVR_LOG("[ac4 window] WINLIVE: fast 3D screen sizes ready (game picture %ux%u, screen picture %ux%u)", rw, rh, sw, sh);
+    }
+    bvr::d3d11_hook::set_pre_resize_hook(&pre_resize); bvr::d3d11_hook::set_post_resize_hook(&post_resize);
+    bvr::acb::live_load_settings();
     bool ok = true;
     if (auto* p = patch("GetWindowRect", reinterpret_cast<void*>(&window_rect))) windowRectOriginal = reinterpret_cast<WindowRect>(p); else ok = false;
     if (auto* p = patch("GetClientRect", reinterpret_cast<void*>(&client_rect))) clientRectOriginal = reinterpret_cast<ClientRect>(p); else ok = false;
@@ -306,6 +466,7 @@ void draw_ui() {
 void status() {
     RECT real{}; if (gameWindow) ::GetClientRect(gameWindow, &real);
     BVR_LOG("[ac4 window] input frames blocked while in background %u; engine %ux%u, actual game source %ux%u, desktop client %ldx%ld, engine size queries %u / client %u, fullscreen refused %u", inputBlocked.load(), renderW, renderH, actualW.load(), actualH.load(), real.right - real.left, real.bottom - real.top, queries.load(), clientQueries.load(), fullscreenRefused.load());
+    if (liveTries.load() || liveArmed.load() || fastRW) bvr::acb::live_status();
 }
 void observe_source(unsigned w, unsigned h) {
     actualW = w; actualH = h; presentSeen = true;

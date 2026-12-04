@@ -290,6 +290,9 @@ bool core_command(const char* cmd, const char* args) {
         bvr::frame_inspector::arm(mode, count);
     } else if (strcmp(cmd, "vrinput") == 0) {
         bvr::input::handle_command(args); // logs its own echoes
+    } else if (strcmp(cmd, "vrpanelkeep") == 0) {
+        unsigned ms = 500; sscanf_s(args, "%u", &ms);   // PANELKEEP2 live switch
+        bvr::vr::set_panel_keep_ms(ms);
     } else if (strcmp(cmd, "vrpace") == 0) {
         bvr::vr::handle_pace_command(args);
     } else if (strcmp(cmd, "vrmirror") == 0) {

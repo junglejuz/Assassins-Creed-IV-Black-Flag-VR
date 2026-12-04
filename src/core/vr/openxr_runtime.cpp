@@ -190,6 +190,9 @@ std::vector<XrSwapchainImageD3D11KHR> g_panelImages;
 uint32_t g_panelSwapW = 0, g_panelSwapH = 0;
 ID3D11Texture2D* g_panelTex = nullptr; // render thread only (overlay sets it each present)
 bool g_panelPlaced = false;
+std::atomic<uint32_t> g_panelReplaceMs{500};   // PANELKEEP2 (see set_panel_texture)
+static ULONGLONG s_panelNullSince = 0;
+static const char* s_panelUnplaceWhy = "start";
 XrPosef g_panelPose{{0, 0, 0, 1}, {0, 0, 0}};
 std::atomic<float> g_panelWidthM{0.984f}, g_panelDistM{1.30f};
 // JJ 2026-10-04: "constricts the view too much" - clear centre 18 -> 32 deg, fade 18 -> 16 (full
@@ -1990,6 +1993,83 @@ void release_mirror() {
     g_mirrorFmt = DXGI_FORMAT_UNKNOWN;
 }
 
+// MIRRORDLSS (2026-11-27, JJ: "those little lantern lights ... when I look at their light on the desktop mirror, they flicker"):
+// the window showed the game's RAW left picture - the DLSS input, jittered a sub-pixel every frame, no anti-aliasing - so small
+// bright lights sparkled there while the headset (DLSS output) was steady. Sim: fine-detail change frame to frame 1.7-2.3 in the
+// window picture vs 0.42-0.56 in the headset's left eye. Now the FINISHED left eye image (after DLSS / the held-left finish) is
+// copied aside and drawn, scaled, onto the backbuffer at the end of every stereo present (after both eyes' captures), raw bytes in
+// and out (UNORM views on both sides, like the plain eye copy). `vrmirror eye on|off` (default on; off = the raw picture again).
+std::atomic<bool> g_mirrorEye{true};
+ID3D11Texture2D* g_mirrorEyeTex = nullptr; ID3D11ShaderResourceView* g_mirrorEyeSrv = nullptr;
+std::atomic<int> g_mirrorEyeSave{0};   // `vrmirror save N`: the next N windows saved as shown (self-check)
+bool g_mirrorEyeValid = false; std::atomic<uint32_t> g_mirrorEyeKeeps{0}, g_mirrorEyeBlits{0}, g_mirrorEyeFails{0};
+void mirror_eye_release() {
+    if (g_mirrorEyeSrv) { g_mirrorEyeSrv->Release(); g_mirrorEyeSrv = nullptr; }
+    if (g_mirrorEyeTex) { g_mirrorEyeTex->Release(); g_mirrorEyeTex = nullptr; }
+    g_mirrorEyeValid = false;
+}
+DXGI_FORMAT mirror_typeless(DXGI_FORMAT f) {
+    switch (f) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    default: return DXGI_FORMAT_UNKNOWN;
+    }
+}
+DXGI_FORMAT mirror_unorm(DXGI_FORMAT f) {
+    const DXGI_FORMAT t = mirror_typeless(f);
+    return t == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM : t == DXGI_FORMAT_B8G8R8A8_TYPELESS ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_UNKNOWN;
+}
+// A finished eye image (still acquired): keep the LEFT one for the window.
+ID3D11Texture2D* window_mirror_source();   // WINDOWMIRROR, below
+void mirror_keep(int e, ID3D11Texture2D* img) {
+    if (e != 0 || !img || !g_mirrorEye.load(std::memory_order_relaxed) || !g_device || !g_context) return;
+    // WINDOWMIRROR (2026-11-29, JJ: in 3D-screen mode the desktop window flickered dark / bright with "a duplicate of that 16:9 window"
+    // inset that "moves around with head movement"): the left eye image is the ROOM with the screen in it. Mirror the screen's own
+    // picture instead (the fast 16:9 screen picture, or the eye picture copied aside before the screen was drawn).
+    if (ID3D11Texture2D* s = window_mirror_source()) img = s;
+    D3D11_TEXTURE2D_DESC d{}; img->GetDesc(&d);
+    const DXGI_FORMAT tl = mirror_typeless(d.Format);
+    if (tl == DXGI_FORMAT_UNKNOWN || d.SampleDesc.Count != 1) { if (g_mirrorEyeFails.fetch_add(1) == 0) BVR_LOG("xr: MIRRORDLSS: eye image format %d not supported - window keeps the game picture", int(d.Format)); return; }
+    if (g_mirrorEyeTex) { D3D11_TEXTURE2D_DESC w{}; g_mirrorEyeTex->GetDesc(&w); if (w.Width != d.Width || w.Height != d.Height || w.Format != tl) mirror_eye_release(); }
+    if (!g_mirrorEyeTex) {
+        D3D11_TEXTURE2D_DESC td = d; td.Format = tl; td.MipLevels = 1; td.ArraySize = 1; td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = 0; td.MiscFlags = 0;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{}; sd.Format = mirror_unorm(tl); sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
+        if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_mirrorEyeTex)) || FAILED(g_device->CreateShaderResourceView(g_mirrorEyeTex, &sd, &g_mirrorEyeSrv))) {
+            if (g_mirrorEyeFails.fetch_add(1) == 0) BVR_LOG("xr: MIRRORDLSS: texture setup FAILED - window keeps the game picture");
+            mirror_eye_release(); return;
+        }
+    }
+    g_context->CopyResource(g_mirrorEyeTex, img);
+    g_mirrorEyeValid = true;
+    g_mirrorEyeKeeps.fetch_add(1, std::memory_order_relaxed);
+}
+// End of a stereo present (both captures done): the window shows the last finished left eye. False = nothing drawn.
+bool mirror_eye_present(IDXGISwapChain* swapchain) {
+    if (!g_mirrorEye.load(std::memory_order_relaxed) || !g_mirrorEyeValid || !g_mirrorEyeSrv || !g_device || !g_context) return false;
+    ID3D11Texture2D* bb = nullptr;
+    if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&bb))) || !bb) return false;
+    D3D11_TEXTURE2D_DESC bd{}; bb->GetDesc(&bd);
+    bool ok = false;
+    if (const DXGI_FORMAT rf = mirror_unorm(bd.Format); rf != DXGI_FORMAT_UNKNOWN) {
+        D3D11_RENDER_TARGET_VIEW_DESC rd{}; rd.Format = rf; rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        ID3D11RenderTargetView* rtv = nullptr;
+        if (SUCCEEDED(g_device->CreateRenderTargetView(bb, &rd, &rtv)) && rtv) {
+            ok = bvr::blit::shift_copy(g_context, rtv, bd.Width, bd.Height, g_mirrorEyeSrv, 0.0f);
+            rtv->Release();
+            if (ok && g_mirrorEyeSave.load() > 0) {
+                const int k = g_mirrorEyeSave.fetch_sub(1); wchar_t path[MAX_PATH];
+                swprintf_s(path, L"%s\\captures\\window_shown_%02d.bmp", bvr::log::data_dir(), k);
+                bvr::gfx_hud::save_texture_bmp(g_context, bb, path);
+            }
+        }
+    }
+    bb->Release();
+    if (ok) { if (g_mirrorEyeBlits.fetch_add(1, std::memory_order_relaxed) == 0) BVR_LOG("xr: MIRRORDLSS: desktop window shows the finished left eye (DLSS output), %ux%u", bd.Width, bd.Height); }
+    else if (g_mirrorEyeFails.fetch_add(1) == 0) BVR_LOG("xr: MIRRORDLSS: window blit FAILED (backbuffer format %d) - game picture kept", int(bd.Format));
+    return ok;
+}
+
 // The eye pin for one present (see the block comment at the globals). Uses
 // the game device straight off the backbuffer, so it works with or without a
 // live XR session. eyeSign: -1 = this backbuffer is the LEFT eye (snapshot),
@@ -2110,11 +2190,26 @@ void screen_room_release(); // SCREENROOM, below: its views reference the eye im
 std::atomic<bool> g_window{false};
 std::atomic<float> g_windowDistM{3.0f}, g_windowWidthM{4.3f};   // 4.3 m at 3 m = the game's own 71.5 deg 16:9 view
 bool g_windowPlaced = false; XrPosef g_windowPose{};
+// WINDOWLEAN (2026-12-05, JJ: "with the 3D window option, is it possible to include movement tracking but not head rotation tracking?"):
+// the eyes follow the head's POSITION relative to the seat the screen was placed from (screen frame, level), never its rotation; each
+// eye's lens is aimed through the screen's edges from there, so leaning in or to the side looks around the screen like a window.
+// The seat (screen anchor + level heading) is copied here for the game thread. Ini WindowHeadMove, `aa window headmove on|off`.
+std::atomic<bool> g_windowHeadMove{true}, g_winSeatOk{false};   // WINDOWLEAN on by default (JJ 2026-12-05)
+std::atomic<float> g_winSeat[7]{};   // anchor x y z, screen heading quaternion x y z w
 // WINDOWKEEP (2026-11-25, JJ: resizing "shouldn't follow head movement, it should just resize at its current position"): the head
 // point + heading the screen was placed from are kept; size / distance changes rebuild the pose from them. Only switching the mode
 // on and a recentre take a new anchor.
 XrQuaternionf g_windowAnchorQ{0, 0, 0, 1}; XrVector3f g_windowAnchorP{};
 std::atomic<uint32_t> g_windowComposed{0}, g_windowFails{0};
+std::atomic<bool> g_windowLoadLeftOnly{false};   // WINDOWLOAD v1 (left presents only) - off: v2 gives both eyes one camera in loads
+std::atomic<float> g_windowFovDeg{0.0f}, g_windowConvM{0.0f};   // WINDOWVIEW (see get_stereo_pose)
+std::atomic<bool> g_windowHudGamma{true};   // WINDOWHUDGAMMA A/B (`aa window hud gamma on|off`)
+// WINDOWHUDSINGLE (2026-11-29, JJ: the HUD painted on the screen is soft and a bigger HUD sheet changed nothing = the eye picture's own
+// sharpness + VD's warp are the limit): the HUD as ONE quad layer for both eyes at the screen (VD composites it from its own texture;
+// AKVR PANELONE: one quad read at the right depth). Only with the HUD off the screen (`aa window hud single`).
+std::atomic<bool> g_windowHudSingle{false};
+std::atomic<bool> g_windowHudEye{true}; std::atomic<uint32_t> g_windowHudDrawn{0}, g_windowHudFails{0};   // WINDOWHUDEYE (declared in the header)
+bool g_windowHudEyeThisFrame = false;   // present thread: the HUD went onto the screen in this frame's eye pictures
 bool window_compose(int e, uint32_t idx);   // below SCREENROOM
 void window_release();
 
@@ -2122,6 +2217,12 @@ void window_release();
 // headset image stays acquired from the left eye's capture until the finish hook has written it (normally right
 // after the right eye's capture; whenever the pair ends early, at that point). Present thread only.
 std::atomic<EyeDeferHook> g_eyeDeferHook{nullptr};
+// WINDOWFAST state (see window_compose)
+unsigned g_winFastW = 0, g_winFastH = 0;
+ID3D11Texture2D* g_winEyeTex[2]{}; ID3D11ShaderResourceView* g_winEyeSrv[2]{}; ID3D11RenderTargetView* g_winEyeRtv[2]{};
+bool g_capToWin = false, g_heldLeftToWin = false, g_winEyeFresh[2]{};
+std::atomic<uint32_t> g_winFastCaps{0}, g_winFastFails{0};
+void win_fast_release();
 std::atomic<EyeFinishHook> g_eyeFinishHook{nullptr};
 bool g_heldLeft = false;
 uint32_t g_heldLeftIndex = 0;
@@ -2135,8 +2236,10 @@ void flush_held_left(bool early, const char* why) {
         BVR_LOG("xr: held left eye image released early (%s)", why);
     if (g_swapchains[0] == XR_NULL_HANDLE || g_heldLeftIndex >= g_images[0].size()) return;
     ID3D11Texture2D* dst = g_images[0][g_heldLeftIndex].texture;
-    if (EyeFinishHook f = g_eyeFinishHook.load(std::memory_order_relaxed)) f(g_context, dst);
+    ID3D11Texture2D* fin = (g_heldLeftToWin && g_winEyeTex[0]) ? g_winEyeTex[0] : dst; g_heldLeftToWin = false;   // WINDOWFAST
+    if (EyeFinishHook f = g_eyeFinishHook.load(std::memory_order_relaxed)) f(g_context, fin);
     window_compose(0, g_heldLeftIndex);
+    mirror_keep(0, dst);   // MIRRORDLSS: the finished (DLSS) left eye for the desktop window
     if (g_eyeSaveMask.load(std::memory_order_relaxed) & 1) {
         wchar_t path[MAX_PATH];
         swprintf_s(path, L"%s\\eye_left.bmp", g_eyeSaveDir);
@@ -2266,7 +2369,11 @@ bool copy_transition(ID3D11Texture2D* src) {
 }
 
 void create_panel_swapchain(uint32_t w, uint32_t h) {
+    // PANELKEEP (AC4VR 2026-12-01, JJ: "selecting an option in the VR panel is making the VR panel redraw where the head is"): a
+    // live DLSS mode change resizes the game picture -> the panel texture is rebuilt at the new size; keep the panel where it is.
+    const bool keepPlaced = g_panelPlaced;
     destroy_panel_swapchain();
+    g_panelPlaced = keepPlaced;
     if (!g_swapFormat || g_session == XR_NULL_HANDLE) return;
     // Batman City 2026-10-08: after a graphics-driver fault took Virtual Desktop's side down, this failed every frame
     // (568 tries in 6 s). Try at most every 2 s.
@@ -2481,6 +2588,8 @@ void teardown_session(const char* why) {
     g_space = XR_NULL_HANDLE; // SVRSPACE: one of the two above
     g_spaceIsStage = false;
     if (g_session != XR_NULL_HANDLE) { xrDestroySession(g_session); g_session = XR_NULL_HANDLE; }
+    mirror_eye_release();   // MIRRORDLSS: made on the game device
+    win_fast_release();     // WINDOWFAST
     if (g_context) { g_context->Release(); g_context = nullptr; }
     if (g_device) { g_device->Release(); g_device = nullptr; }
     g_sessionBegun = false;
@@ -3211,7 +3320,11 @@ static bool wait_frame_state(XrResult& r, int64_t tPhase) {
 }
 
 namespace { XrResult feed_live_screen(IDXGISwapChain* sc, const XrFrameState& fs); std::atomic<bool> g_feedLive{true}; }
-namespace { std::atomic<bool> g_loadStereo{false}; bool g_loadPairValid{}; void load_stereo_stash(IDXGISwapChain* sc); }   // LOAD3D (defined beside feed_live_screen)
+namespace { std::atomic<bool> g_engineLoadingNow{false}; std::atomic<bool> g_loadStereo{false}; bool g_loadPairValid{}; void load_stereo_stash(IDXGISwapChain* sc);
+            std::atomic<bool> g_loadMonoFlat{true};   // LOADMONO (get_stereo_pose)
+            // LOADCAP (2026-11-29, JJ: 3D-screen loading "a bit jittery" while running): loads free-run (frame-bound loader) and their
+            // pictures land unevenly against the 90 Hz feed. > 0 = presents during a load are spaced to at most this rate. `vrload cap <fps>`.
+            std::atomic<int> g_loadCapFps{0}; std::atomic<uint32_t> g_loadCapWaits{0}; }   // LOAD3D (defined beside feed_live_screen)
 
 void on_present_begin(IDXGISwapChain* swapchain) {
     PhaseScope psBegin(kPhPresentBegin); // records on every return path
@@ -3311,6 +3424,21 @@ void on_present_begin(IDXGISwapChain* swapchain) {
             if (!loggedUnfocus.exchange(true)) BVR_LOG("xr: UNFOCUSINLINE - session VISIBLE: feed frames begin/end on the present thread (pace thread only waits)");
         }
         if (!inlineFeed && g_unfocusLock.load(std::memory_order_relaxed)) set_mt_protect(true);   // UNFOCUSLOCK: before any pace-thread frame call
+        if (forcedInline) {   // LOADCAP: space load presents to the cap (high-resolution clock, spin the last 1.5 ms)
+            const int cap = g_loadCapFps.load(std::memory_order_relaxed);
+            static LARGE_INTEGER qf{}, last{};
+            if (!qf.QuadPart) QueryPerformanceFrequency(&qf);
+            LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+            if (cap >= 20 && cap <= 240 && last.QuadPart) {
+                const LONGLONG step = qf.QuadPart / cap, due = last.QuadPart + step;
+                if (now.QuadPart < due) {
+                    g_loadCapWaits.fetch_add(1, std::memory_order_relaxed);
+                    for (;;) { QueryPerformanceCounter(&now); const LONGLONG left = due - now.QuadPart; if (left <= 0) break;
+                               if (left * 1000 / qf.QuadPart > 2) Sleep(1); else YieldProcessor(); }
+                }
+            }
+            last = now;
+        }
         if (forcedInline && g_loadStereo.load(std::memory_order_relaxed)) load_stereo_stash(swapchain);   // LOAD3D
         else g_loadPairValid = false;
         if (g_frameOpen) {
@@ -4136,8 +4264,10 @@ ID3D11Texture2D* g_flatTex = nullptr;
 ID3D11ShaderResourceView* g_flatSrv = nullptr;
 std::vector<ID3D11RenderTargetView*> g_eyeRtv[2];
 std::atomic<uint32_t> g_screenRoomFrames{0};
+void eye_rtv_raw_release();   // WINDOWHUDGAMMA, below
 
 void screen_room_release() {
+    eye_rtv_raw_release();
     if (g_flatSrv) { g_flatSrv->Release(); g_flatSrv = nullptr; }
     if (g_flatTex) { g_flatTex->Release(); g_flatTex = nullptr; }
     for (auto& v : g_eyeRtv) {
@@ -4207,6 +4337,29 @@ ID3D11RenderTargetView* eye_rtv(int e, uint32_t idx) {
     return rtv;
 }
 
+// WINDOWHUDGAMMA (2026-11-29, JJ: the HUD on the 3D screen "washed out, as if the gamma is wrong"): the sRGB eye view re-encoded the
+// sheet's gamma bytes. A plain (non-sRGB) view of the same image blends the HUD over the game picture in gamma space, as the game does
+// (AKN HUDINEYE). Null when the image's format has no such view (then the sRGB view is used).
+std::vector<ID3D11RenderTargetView*> g_eyeRtvRaw[2]; bool g_eyeRtvRawFailed = false;
+ID3D11RenderTargetView* eye_rtv_raw(int e, uint32_t idx) {
+    if (g_eyeRtvRawFailed) return nullptr;
+    if (g_eyeRtvRaw[e].size() != g_images[e].size()) g_eyeRtvRaw[e].assign(g_images[e].size(), nullptr);
+    if (idx >= g_eyeRtvRaw[e].size()) return nullptr;
+    ID3D11RenderTargetView*& rtv = g_eyeRtvRaw[e][idx];
+    if (!rtv) {
+        D3D11_TEXTURE2D_DESC d{}; g_images[e][idx].texture->GetDesc(&d);
+        D3D11_RENDER_TARGET_VIEW_DESC rd{}; rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rd.Format = (d.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS || d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) ? DXGI_FORMAT_R8G8B8A8_UNORM :
+                    (d.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_UNKNOWN;
+        if (rd.Format == DXGI_FORMAT_UNKNOWN || FAILED(g_device->CreateRenderTargetView(g_images[e][idx].texture, &rd, &rtv))) {
+            rtv = nullptr; g_eyeRtvRawFailed = true;
+            BVR_LOG("xr: WINDOWHUDGAMMA: eye image format %u has no plain view - HUD drawn through the sRGB view", unsigned(d.Format));
+        }
+    }
+    return rtv;
+}
+void eye_rtv_raw_release() { for (auto& v : g_eyeRtvRaw) { for (auto*& r : v) if (r) { r->Release(); r = nullptr; } v.clear(); } g_eyeRtvRawFailed = false; }
+
 bool screen_room_render(ID3D11Texture2D* backbuffer, const XrPosef& screen, float wM, float hM) {
     if (!g_viewsValid || g_swapchains[0] == XR_NULL_HANDLE || g_swapchains[1] == XR_NULL_HANDLE) return false;
     if (!flat_copy(backbuffer)) {
@@ -4272,6 +4425,48 @@ bool screen_room_render(ID3D11Texture2D* backbuffer, const XrPosef& screen, floa
 
 // WINDOW (see the declaration): copy the finished eye picture aside, then draw it onto the room screen in its own image.
 ID3D11Texture2D* g_winTex = nullptr; ID3D11ShaderResourceView* g_winSrv = nullptr;
+bool g_winLastFast = false;   // WINDOWMIRROR: the last composed eye came from the fast screen picture (else from g_winTex)
+// WINDOWFAST (2026-11-27, JJ: "I would have expected the 16:9 window version to run at a much faster frame rate" - it rendered the full
+// near-square eye and DLSS'd to the full headset image, then drew it on the screen: +8 %). A session STARTED with the screen on renders a
+// 16:9 picture sized to the screen's share of the view (the adapter sets it, set_window_fast), and each eye's capture / DLSS output goes
+// into a 16:9 texture of the screen's pixel size, which window_compose draws on the screen directly. Stereo frames only (AFW / loads keep
+// the old path). Switching the screen off waits for the next start in such a session (the picture is 16:9).
+void win_fast_release() {
+    for (int e = 0; e < 2; ++e) {
+        if (g_winEyeRtv[e]) g_winEyeRtv[e]->Release();
+        if (g_winEyeSrv[e]) g_winEyeSrv[e]->Release();
+        if (g_winEyeTex[e]) g_winEyeTex[e]->Release();
+        g_winEyeRtv[e] = nullptr; g_winEyeSrv[e] = nullptr; g_winEyeTex[e] = nullptr; g_winEyeFresh[e] = false;
+    }
+}
+bool win_fast_ready() {
+    if (!g_winFastW || !g_window.load(std::memory_order_relaxed) || !g_device) return false;
+    if (g_winEyeTex[0] && g_winEyeTex[1]) {   // WINLIVE: the screen picture size can change live (set_window_fast again)
+        D3D11_TEXTURE2D_DESC d{}; g_winEyeTex[0]->GetDesc(&d);
+        if (d.Width == g_winFastW && d.Height == g_winFastH) return true;
+        if (g_heldLeftToWin || g_winEyeFresh[0] || g_winEyeFresh[1]) return false;   // a picture is in flight in the old textures
+        win_fast_release();
+    }
+    const DXGI_FORMAT view = static_cast<DXGI_FORMAT>(g_swapFormat), tl = mirror_typeless(view);
+    if (tl == DXGI_FORMAT_UNKNOWN) { if (g_winFastFails.fetch_add(1) == 0) BVR_LOG("xr: WINDOWFAST: headset format %d not supported - old screen path", int(view)); g_winFastW = 0; return false; }
+    for (int e = 0; e < 2; ++e) {
+        D3D11_TEXTURE2D_DESC td{}; td.Width = g_winFastW; td.Height = g_winFastH; td.MipLevels = td.ArraySize = 1; td.Format = tl; td.SampleDesc = {1, 0};
+        td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{}; sd.Format = view; sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D; sd.Texture2D.MipLevels = 1;
+        D3D11_RENDER_TARGET_VIEW_DESC rd{}; rd.Format = mirror_unorm(tl); rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (FAILED(g_device->CreateTexture2D(&td, nullptr, &g_winEyeTex[e])) || FAILED(g_device->CreateShaderResourceView(g_winEyeTex[e], &sd, &g_winEyeSrv[e])) ||
+            FAILED(g_device->CreateRenderTargetView(g_winEyeTex[e], &rd, &g_winEyeRtv[e]))) {
+            BVR_LOG("xr: WINDOWFAST: screen textures FAILED - old screen path"); win_fast_release(); g_winFastW = 0; return false;
+        }
+    }
+    BVR_LOG("xr: WINDOWFAST: screen pictures %ux%u per eye (DLSS / the game picture go straight to the screen)", g_winFastW, g_winFastH);
+    return true;
+}
+ID3D11Texture2D* window_mirror_source() {
+    if (!g_window.load(std::memory_order_relaxed) || !g_windowComposed.load(std::memory_order_relaxed)) return nullptr;
+    if (g_winFastW && g_winEyeTex[0] && g_winLastFast) return g_winEyeTex[0];
+    return g_winTex;
+}
 void window_release() { if (g_winSrv) { g_winSrv->Release(); g_winSrv = nullptr; } if (g_winTex) { g_winTex->Release(); g_winTex = nullptr; } }
 bool window_compose(int e, uint32_t idx) {
     if (!g_window.load(std::memory_order_relaxed)) return false;
@@ -4295,7 +4490,14 @@ bool window_compose(int e, uint32_t idx) {
         BVR_LOG("xr: WINDOW screen placed %.2f m ahead, %.2f m wide (16:9)", g_windowDistM.load(), g_windowWidthM.load());
     }
     g_windowPose = pose_in_front(g_windowAnchorQ, g_windowAnchorP.x, g_windowAnchorP.y, g_windowAnchorP.z, g_windowDistM.load(std::memory_order_relaxed), 0.0f);   // WINDOWKEEP
-    g_context->CopyResource(g_winTex, img);
+    {   // WINDOWLEAN: the seat for the game thread
+        const float sv[7] = {g_windowAnchorP.x, g_windowAnchorP.y, g_windowAnchorP.z, g_windowPose.orientation.x, g_windowPose.orientation.y, g_windowPose.orientation.z, g_windowPose.orientation.w};
+        for (int i = 0; i < 7; ++i) g_winSeat[i].store(sv[i], std::memory_order_relaxed);
+        g_winSeatOk.store(true, std::memory_order_release);
+    }
+    ID3D11ShaderResourceView* srcSrv = g_winSrv;
+    if (g_winEyeFresh[e] && g_winEyeSrv[e]) { srcSrv = g_winEyeSrv[e]; g_winEyeFresh[e] = false; g_winLastFast = true; }   // WINDOWFAST: already the screen picture
+    else { g_context->CopyResource(g_winTex, img); g_winLastFast = false; }
     const float hw = g_windowWidthM.load(std::memory_order_relaxed) * 0.5f, hh = hw * 9.0f / 16.0f;
     const float offs[4][3] = {{-hw, hh, 0.0f}, {hw, hh, 0.0f}, {-hw, -hh, 0.0f}, {hw, -hh, 0.0f}};
     float clip[4][4];
@@ -4306,9 +4508,49 @@ bool window_compose(int e, uint32_t idx) {
         eye_clip(g_views[e], wpt, clip[c]);
     }
     ID3D11RenderTargetView* rtv = eye_rtv(e, idx);
-    const bool ok = rtv && bvr::blit::screen_in_eye(g_context, rtv, g_swapW, g_swapH, g_winSrv, clip);
+    const bool ok = rtv && bvr::blit::screen_in_eye(g_context, rtv, g_swapW, g_swapH, srcSrv, clip);
     if (!ok) { ++g_windowFails; return false; }
     if (g_windowComposed.fetch_add(1) == 0) BVR_LOG("xr: WINDOW live - each eye's picture drawn on the room screen");
+    // WINDOWHUDEYE (2026-11-28, JJ: HUD "floating in front of" the screen - the per-eye HUD quads, whose depth Virtual Desktop no longer
+    // reads the way it did: memory vd-quad-layers-no-parallax CONFLICT): the gameplay HUD sheet is painted onto the screen itself, inside
+    // this eye's picture = exactly the screen's depth. Menus (pause / map) keep their own panel.
+    g_windowHudEyeThisFrame = false;
+    const bool menuNow = g_hudMenuNow.load(std::memory_order_relaxed) ||
+                         (g_hudMenuSeenAt.load(std::memory_order_relaxed) != 0 &&
+                          g_presentsSeen.load(std::memory_order_relaxed) - g_hudMenuSeenAt.load(std::memory_order_relaxed) < 12);
+    if (g_windowHudEye.load(std::memory_order_relaxed) && !menuNow) {
+        HudTextureProviderFn prov = g_hudTexProvider.load(std::memory_order_relaxed);
+        ID3D11Texture2D* hudTex = prov ? prov(g_context) : nullptr;
+        static ID3D11Texture2D* srvTex = nullptr; static ID3D11ShaderResourceView* hudSrv = nullptr;
+        if (hudTex && hudTex != srvTex) {
+            if (hudSrv) { hudSrv->Release(); hudSrv = nullptr; }
+            srvTex = nullptr;
+            if (SUCCEEDED(g_device->CreateShaderResourceView(hudTex, nullptr, &hudSrv))) srvTex = hudTex;
+        }
+        if (hudTex && hudSrv) {
+            D3D11_TEXTURE2D_DESC hd{}; hudTex->GetDesc(&hd);
+            // The sheet maps onto the screen; with the centred-band crop only that band does (the sheet reaches past the screen's
+            // top and bottom, where nothing is drawn).
+            float sh = hh; const float ca = g_hudAspect.load(std::memory_order_relaxed);
+            if (g_hudCropToAspect.load(std::memory_order_relaxed) && ca > 0.1f && hd.Width && hd.Height) {
+                const float band = (float(hd.Width) / ca) / float(hd.Height);
+                if (band > 0.05f && band < 1.0f) sh = hh / band;
+            }
+            const float ho[4][3] = {{-hw, sh, 0.0f}, {hw, sh, 0.0f}, {-hw, -sh, 0.0f}, {hw, -sh, 0.0f}};
+            float hclip[4][4];
+            for (int c = 0; c < 4; ++c) {
+                float r[3], wpt[3];
+                bvr::xrmath::quat_rotate(g_windowPose.orientation.x, g_windowPose.orientation.y, g_windowPose.orientation.z, g_windowPose.orientation.w, ho[c], r);
+                wpt[0] = g_windowPose.position.x + r[0]; wpt[1] = g_windowPose.position.y + r[1]; wpt[2] = g_windowPose.position.z + r[2];
+                eye_clip(g_views[e], wpt, hclip[c]);
+            }
+            ID3D11RenderTargetView* hudRtv = g_windowHudGamma.load(std::memory_order_relaxed) ? eye_rtv_raw(e, idx) : nullptr;   // WINDOWHUDGAMMA: gamma-space blend
+            if (bvr::blit::premul_in_eye(g_context, hudRtv ? hudRtv : rtv, g_swapW, g_swapH, hudSrv, hclip)) {
+                g_windowHudEyeThisFrame = true;
+                if (g_windowHudDrawn.fetch_add(1) == 0) BVR_LOG("xr: WINDOWHUDEYE - the HUD is painted onto the 3D screen (%ux%u sheet)", hd.Width, hd.Height);
+            } else if (g_windowHudFails.fetch_add(1) < 3) BVR_LOG("xr: WINDOWHUDEYE - HUD draw onto the screen FAILED (HUD quads used)");
+        }
+    }
     return true;
 }
 
@@ -4479,7 +4721,23 @@ XrResult feed_live_screen(IDXGISwapChain* sc, const XrFrameState& fs) {
             g_screenPlaced = true;
         }
         const float w = g_screenWidthM.load(std::memory_order_relaxed);
-        if (screen_room_render(bb, g_screenPose, w, screen_h(w))) {
+        // WINDOWLOAD (2026-11-29, JJ: in the 3D-screen mode "the loading screen kind of flickers between what looks like possibly both the
+        // eyes"): load frames are still labelled left / right and rendered from the seat's two eyes (off-axis, offset), and this flat
+        // screen showed every present = left, right, left... In screen mode only the LEFT (or unlabelled) presents update it.
+        ID3D11Texture2D* src = bb;
+        if (g_window.load(std::memory_order_relaxed)) {
+            static ID3D11Texture2D* held = nullptr; static bool heldValid = false;
+            D3D11_TEXTURE2D_DESC bd{}; bb->GetDesc(&bd);
+            if (held) { D3D11_TEXTURE2D_DESC hd{}; held->GetDesc(&hd); if (hd.Width != bd.Width || hd.Height != bd.Height || hd.Format != bd.Format) { held->Release(); held = nullptr; heldValid = false; } }
+            if (!held) { D3D11_TEXTURE2D_DESC td = bd; td.MipLevels = 1; td.ArraySize = 1; td.SampleDesc = {1, 0}; td.Usage = D3D11_USAGE_DEFAULT;
+                         td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = 0; td.MiscFlags = 0;
+                         if (FAILED(g_device->CreateTexture2D(&td, nullptr, &held))) held = nullptr; }
+            if (held && (g_windowLoadLeftOnly.load(std::memory_order_relaxed) ? g_srDirectEye.load(std::memory_order_acquire) <= 0 : true)) { g_context->CopyResource(held, bb); heldValid = true; }   // v2: every frame (both eyes share one camera in loads)
+            if (held && heldValid) src = held;
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) BVR_LOG("xr: WINDOWLOAD - 3D-screen mode: the loading screen shows the left eye's frames only");
+        }
+        if (screen_room_render(src, g_screenPose, w, screen_h(w))) {
             for (int e = 0; e < 2; ++e) {
                 pv[e].pose = g_views[e].pose; pv[e].fov = g_views[e].fov;
                 pv[e].subImage.swapchain = g_swapchains[e];
@@ -4526,6 +4784,19 @@ std::atomic<uint32_t> g_stretches{0};
 // mayDefer: the left eye of a held pair - the defer hook may take it and write dst later (OVERLAP); returns true then.
 bool capture_frame(int eye, uint32_t index, ID3D11Texture2D* backbuffer, bool mayDefer) {
     ID3D11Texture2D* dst = g_images[eye][index].texture;
+    if (g_capToWin) {   // WINDOWFAST: the eye goes into its 16:9 screen picture (DLSS reconstructs to that size)
+        dst = g_winEyeTex[eye]; g_winEyeFresh[eye] = true; g_winFastCaps.fetch_add(1, std::memory_order_relaxed);
+        if (mayDefer && eye == 0)
+            if (EyeDeferHook d = g_eyeDeferHook.load(std::memory_order_relaxed))
+                if (d(g_context, dst, backbuffer)) { g_heldLeftToWin = true; return true; }
+        if (EyeCaptureHook h = g_eyeCaptureHook.load(std::memory_order_relaxed))
+            if (h(g_context, eye, dst, backbuffer)) return false;
+        D3D11_TEXTURE2D_DESC bd{}; backbuffer->GetDesc(&bd);
+        if (bd.Width == g_winFastW && bd.Height == g_winFastH && mirror_typeless(bd.Format) == mirror_typeless(static_cast<DXGI_FORMAT>(g_swapFormat))) g_context->CopyResource(dst, backbuffer);
+        else if (!(flat_copy(backbuffer) && bvr::blit::shift_copy(g_context, g_winEyeRtv[eye], g_winFastW, g_winFastH, g_flatSrv, 0.0f)) && g_winFastFails.fetch_add(1) < 4)
+            BVR_LOG("xr: WINDOWFAST: game picture %ux%u -> screen %ux%u blit FAILED", bd.Width, bd.Height, g_winFastW, g_winFastH);
+        return false;
+    }
     if (mayDefer && eye == 0)
         if (EyeDeferHook d = g_eyeDeferHook.load(std::memory_order_relaxed))
             if (d(g_context, dst, backbuffer)) return true;
@@ -4864,7 +5135,9 @@ void on_present_end(IDXGISwapChain* swapchain) {
                     // included. Under an engine letterbox the copy becomes an
                     // unsqueeze blit instead (session 22, capture_frame).
                     int64_t tCap = phase_now();
+                    g_capToWin = srFrame && !afwFrame && win_fast_ready();   // WINDOWFAST
                     deferred = capture_frame(target, index, backbuffer, pairHold && srFrame && target == 0);
+                    g_capToWin = false;
                     phase_record(kPhCapture, tCap);
                     // Complete deferred LEFT before RIGHT evidence is recorded
                     // or its acquired image is released. The adapter refreshes
@@ -4924,6 +5197,7 @@ void on_present_end(IDXGISwapChain* swapchain) {
                             }
                         }
                         window_compose(o, oi);
+                        if (oi < g_images[o].size()) mirror_keep(o, g_images[o][oi].texture);   // MIRRORDLSS
                         XrSwapchainImageReleaseInfo ori{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                         release_swapchain_image(g_swapchains[o], &ori);
                     }
@@ -4932,7 +5206,7 @@ void on_present_end(IDXGISwapChain* swapchain) {
                     g_heldLeft = true;
                     g_heldLeftIndex = index;
                 } else {
-                    if (imageReady && (srFrame || afwFrame)) window_compose(target, index);
+                    if (imageReady && (srFrame || afwFrame)) { window_compose(target, index); mirror_keep(target, g_images[target][index].texture); }   // MIRRORDLSS
                     XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                     release_swapchain_image(g_swapchains[target], &ri);
                 }
@@ -5264,7 +5538,8 @@ void on_present_end(IDXGISwapChain* swapchain) {
     // real Present displays it. The window HUD composite comes after (the
     // re-blit would overwrite it).
     int64_t tComp = phase_now();
-    if (srSign > 0) mirror_present(swapchain, srSign);
+    // MIRRORDLSS: every stereo present ends with the finished left eye in the window; the old pin only when there is none yet.
+    if (!(srSign != 0 && mirror_eye_present(swapchain)) && srSign > 0) mirror_present(swapchain, srSign);
     composite_hud(swapchain);
     phase_record(kPhComposite, tComp);
 
@@ -5348,7 +5623,7 @@ void on_present_end(IDXGISwapChain* swapchain) {
                     const bool menuPre = g_hudMenuNow.load(std::memory_order_relaxed) ||
                                          (g_hudMenuSeenAt.load(std::memory_order_relaxed) != 0 &&
                                           g_presentsSeen.load(std::memory_order_relaxed) - g_hudMenuSeenAt.load(std::memory_order_relaxed) < 12);
-                    hudBoxesNow = srFrame && !menuPre && g_hudLowerUpM.load(std::memory_order_relaxed) != 0.0f && g_hudLowSwapchain != XR_NULL_HANDLE && !g_window.load(std::memory_order_relaxed);
+                    hudBoxesNow = srFrame && !menuPre && !g_engineLoadingNow.load(std::memory_order_relaxed) /* LOADBOXES v2: g_loadStereo was the FEATURE flag (always on) - JJ: in-game HUD no longer split. LOADBOXES 2026-12-03 (JJ: loading hint box "cut off and split off down lower"): no corner blocks during loads */ && g_hudLowerUpM.load(std::memory_order_relaxed) != 0.0f && g_hudLowSwapchain != XR_NULL_HANDLE && !g_window.load(std::memory_order_relaxed);
                     if (XR_SUCCEEDED(xrWaitSwapchainImage(g_hudSwapchain, &wi))) {
                         ID3D11Texture2D* dstHud = g_hudImages[idx].texture;
                         if (!hudBoxesNow) g_context->CopyResource(dstHud, hudTex);
@@ -5472,7 +5747,9 @@ void on_present_end(IDXGISwapChain* swapchain) {
                         hudQuad.space = g_space; hudQuad.size = {W, W * 9.0f / 16.0f}; hudQuad.pose = g_windowPose;
                         hudQuad.pose.position = {g_windowPose.position.x + f[0], g_windowPose.position.y + f[1], g_windowPose.position.z + f[2]};
                     }
-                    if (hud_eyes_on() && g_viewsValid) {
+                    if (g_window.load(std::memory_order_relaxed) && g_windowHudEyeThisFrame && !menuNow) {
+                        // WINDOWHUDEYE: the HUD is already painted onto the screen in the eye pictures - no quad
+                    } else if (hud_eyes_on() && g_viewsValid && !(g_window.load(std::memory_order_relaxed) && g_windowHudSingle.load(std::memory_order_relaxed) && !menuNow)) {
                         // Eye e's quad = intended position - (eye e - eye midpoint): seen from the head centre (as
                         // VD draws it) it then lies where eye e would see a quad at the intended distance.
                         hudQuadR = hudQuad;
@@ -5561,7 +5838,11 @@ void on_present_end(IDXGISwapChain* swapchain) {
         g_panelTex->GetDesc(&pd);
         if (g_panelSwapchain == XR_NULL_HANDLE || g_panelSwapW != pd.Width || g_panelSwapH != pd.Height)
             create_panel_swapchain(pd.Width, pd.Height);
-        if (!g_panelPlaced) place_panel();
+        if (!g_panelPlaced) {
+            place_panel();
+            BVR_LOG("vr: PANELKEEP2 - panel placed in front of the head (last un-place by the texture path: %s)", s_panelUnplaceWhy);
+            s_panelUnplaceWhy = "other (recentre / size / session / swapchain)";
+        }
         if (g_panelSwapchain != XR_NULL_HANDLE && g_panelPlaced) {
             uint32_t idx = 0;
             XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -5668,6 +5949,15 @@ void on_resize(unsigned width, unsigned height, unsigned format) {
     if (sameSize) {
         BVR_LOG("xr: same-size ResizeBuffers (%ux%u fmt %u) - XR swapchains kept",
                 width, height, format);
+        return;
+    }
+    // WINLIVE (AC4VR 2026-11-28): with a fixed headset image size (set_output_size) the XR swapchains do not depend on the
+    // back buffer at all - keep them (a new swapchain mid-session crashed VD: memory vd-crash-new-swapchain-midsession).
+    if (g_swapchains[0] != XR_NULL_HANDLE && g_outW.load() && g_outH.load() &&
+        (format == 0 || format == g_backbufferFmt)) {
+        if (width) g_bbW = width;
+        if (height) g_bbH = height;
+        BVR_LOG("xr: ResizeBuffers %ux%u with fixed headset images %ux%u - XR swapchains kept", width, height, g_outW.load(), g_outH.load());
         return;
     }
 
@@ -6107,6 +6397,7 @@ void set_sr_pair_pacing(bool on) {
     g_srPairPacing.store(on, std::memory_order_relaxed);
 }
 
+void set_engine_loading(bool on) { if (g_engineLoadingNow.exchange(on) != on) BVR_LOG("xr: engine loading %s (HUD corner blocks %s)", on ? "ON" : "off", on ? "held in place" : "lowered again"); }
 void set_load_stereo(bool on) { if (g_loadStereo.exchange(on) != on) { g_loadPairValid = false; BVR_LOG("xr: LOAD3D %s", on ? "on (loads in stereo, eyes from consecutive frames)" : "off (loads as a floating screen)"); } }
 bool load_stereo() { return g_loadStereo.load(std::memory_order_relaxed); }
 uint32_t load_stereo_dlss_pairs() { return g_loadFullPairs.load(); }   // LOADDLSS
@@ -6143,16 +6434,50 @@ int get_pose_lag() { return g_poseLag.load(std::memory_order_relaxed); }
 
 bool get_stereo_pose(StereoPose& out) {
     if(!g_stereoPose.read(out)) return false;
+    // LOADMONO (2026-11-29): with "Loading room in 3D" OFF (the floating flat loading screen) both eyes get the head-centre camera during a
+    // load (forced detach), so the flat screen never alternates between two eye pictures (the 3D-screen loading flicker, full-view twin).
+    if (!g_window.load(std::memory_order_relaxed) && g_forceDetach.load(std::memory_order_relaxed) && !g_loadStereo.load(std::memory_order_relaxed) &&
+        g_loadMonoFlat.load(std::memory_order_relaxed)) {
+        const float mx = (out.eyes[0].px + out.eyes[1].px) * 0.5f, my = (out.eyes[0].py + out.eyes[1].py) * 0.5f, mz = (out.eyes[0].pz + out.eyes[1].pz) * 0.5f;
+        for (int e = 0; e < 2; ++e) { out.eyes[e].px = mx; out.eyes[e].py = my; out.eyes[e].pz = mz; }
+    }
     if (g_window.load(std::memory_order_relaxed)) {   // WINDOW: fixed seat, eyes side by side, each looking through the screen frame
         const float dx = out.eyes[1].px - out.eyes[0].px, dy = out.eyes[1].py - out.eyes[0].py, dz = out.eyes[1].pz - out.eyes[0].pz;
         float ipd = sqrtf(dx * dx + dy * dy + dz * dz); if (!(ipd > 0.04f && ipd < 0.09f)) ipd = 0.063f;
-        const float D = g_windowDistM.load(std::memory_order_relaxed), hw = g_windowWidthM.load(std::memory_order_relaxed) * 0.5f, hh = hw * 9.0f / 16.0f;
+        const float D = g_windowDistM.load(std::memory_order_relaxed), hw = g_windowWidthM.load(std::memory_order_relaxed) * 0.5f;
+        // WINDOWVIEW (2026-11-29, JJ: "the camera feels a little bit close ... is it the same camera as the standard flat game?" and the
+        // character "coming out of the window ever so slightly"): the true-window lens is the screen's angle (4.02 m at 3.55 m = 59 deg,
+        // vs the flat game's ~71.5 deg = zoomed in), with zero parallax at the screen distance. g_windowFovDeg > 0 = that horizontal
+        // view instead (like a 3D TV showing a film); g_windowConvM > 0 = the distance (game metres) that lands ON the screen surface
+        // (further = the scene sits further back). 0 / 0 = the true window, as before.
+        const float fovDeg = g_windowFovDeg.load(std::memory_order_relaxed), convM = g_windowConvM.load(std::memory_order_relaxed);
+        const float T = fovDeg > 10.0f && fovDeg < 150.0f ? tanf(fovDeg * 0.5f * 0.01745329f) : hw / D, TV = T * 9.0f / 16.0f;
+        const float C = convM > 0.3f ? convM : D;
+        // WINDOWLEAN: the head centre's offset from the seat in the screen's level frame (x right, y up, +z back), scaled from room metres
+        // to the shown scene (the screen's half width in the room -> its half width at C), so the picture stays exactly the view through
+        // the screen frame from where the eyes really are.
+        float lx = 0.0f, ly = 0.0f, lz = 0.0f;
+        if (g_windowHeadMove.load(std::memory_order_relaxed) && g_winSeatOk.load(std::memory_order_acquire) && !g_forceDetach.load(std::memory_order_relaxed)) {
+            const float v[3] = {(out.eyes[0].px + out.eyes[1].px) * 0.5f - g_winSeat[0].load(std::memory_order_relaxed),
+                                (out.eyes[0].py + out.eyes[1].py) * 0.5f - g_winSeat[1].load(std::memory_order_relaxed),
+                                (out.eyes[0].pz + out.eyes[1].pz) * 0.5f - g_winSeat[2].load(std::memory_order_relaxed)};
+            float r[3];
+            bvr::xrmath::quat_rotate(-g_winSeat[3].load(std::memory_order_relaxed), -g_winSeat[4].load(std::memory_order_relaxed),
+                                     -g_winSeat[5].load(std::memory_order_relaxed), g_winSeat[6].load(std::memory_order_relaxed), v, r);   // into the screen frame
+            const float s = hw > 0.05f ? T * C / hw : 1.0f;
+            lx = std::clamp(r[0], -1.0f, 1.0f) * s; ly = std::clamp(r[1], -1.0f, 1.0f) * s; lz = std::clamp(r[2], -0.6f * D, 2.0f) * s;
+            if (std::isfinite(lx + ly + lz) == false) lx = ly = lz = 0.0f;
+        }
+        const float dist = C + lz;   // eye to the screen plane, in scene units
+        // WINDOWLOAD v2 (2026-11-29, JJ: left-only loading frames were "a really low frame rate and very stuttery"): during a load (forced
+        // detach) both eyes get the SAME centred camera, so every load present is the same picture - no eye flicker, every frame shown.
+        const bool loadMono = g_forceDetach.load(std::memory_order_relaxed);
         out.head = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
         for (int e = 0; e < 2; ++e) {
-            const float ex = (e ? 0.5f : -0.5f) * ipd;
-            out.eyes[e] = {ex, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-            out.angles[e][0] = atanf((-hw - ex) / D); out.angles[e][1] = atanf((hw - ex) / D);
-            out.angles[e][2] = atanf(hh / D); out.angles[e][3] = -atanf(hh / D);
+            const float ex = loadMono ? 0.0f : (e ? 0.5f : -0.5f) * ipd, px = ex + lx;
+            out.eyes[e] = {px, ly, lz, 0.0f, 0.0f, 0.0f, 1.0f};
+            out.angles[e][0] = atanf((-T * C - px) / dist); out.angles[e][1] = atanf((T * C - px) / dist);
+            out.angles[e][2] = atanf((TV * C - ly) / dist); out.angles[e][3] = atanf((-TV * C - ly) / dist);
         }
     }
     g_consumedHeadQuat[0].store(out.head.qx,std::memory_order_relaxed);
@@ -6269,6 +6594,12 @@ void handle_pace_command(const char* args) {
     } else if (strcmp(verb, "unfocuslock") == 0) {
         g_unfocusLock.store(strncmp(rest, "off", 3) != 0);
         BVR_LOG("xr: UNFOCUSLOCK switch %s", g_unfocusLock.load() ? "on" : "off");
+    } else if (strcmp(verb, "loadcap") == 0) {   // LOADCAP: `vrpace loadcap <fps>` (0 = free run, as before)
+        const int v = atoi(rest); g_loadCapFps.store(v >= 20 && v <= 240 ? v : 0);
+        BVR_LOG("xr: LOADCAP %d (%s) - waits so far %u", g_loadCapFps.load(), g_loadCapFps.load() ? "load presents spaced to this rate" : "loads free-run", g_loadCapWaits.load());
+    } else if (strcmp(verb, "loadmono") == 0) {   // LOADMONO: `vrpace loadmono on|off`
+        g_loadMonoFlat.store(strncmp(rest, "off", 3) != 0);
+        BVR_LOG("xr: LOADMONO %s", g_loadMonoFlat.load() ? "on: flat loading screen from one camera" : "off");
     } else if (strcmp(verb, "unfocusinline") == 0) {
         g_unfocusInline.store(strncmp(rest, "off", 3) != 0);
         BVR_LOG("xr: UNFOCUSINLINE %s (unfocused feed frames on the %s thread)", g_unfocusInline.load() ? "ON" : "off", g_unfocusInline.load() ? "present" : "pace");
@@ -6389,6 +6720,13 @@ void handle_pace_command(const char* args) {
 }
 
 void handle_mirror_command(const char* args) {
+    if (strncmp(args, "save ", 5) == 0) { g_mirrorEyeSave.store(atoi(args + 5)); BVR_LOG("xr: MIRRORDLSS: saving the next %d windows as shown", atoi(args + 5)); return; }
+    if (strncmp(args, "eye ", 4) == 0) {   // MIRRORDLSS A/B: on = finished left eye (DLSS), off = the game's raw picture
+        g_mirrorEye.store(strncmp(args + 4, "on", 2) == 0, std::memory_order_relaxed);
+        BVR_LOG("xr: MIRRORDLSS %s | kept %u, shown %u, fails %u", g_mirrorEye.load() ? "ON (window = finished left eye)" : "off (window = game picture)",
+                g_mirrorEyeKeeps.load(), g_mirrorEyeBlits.load(), g_mirrorEyeFails.load());
+        return;
+    }
     if (strncmp(args, "on", 2) == 0) {
         g_mirror.store(true, std::memory_order_relaxed);
         BVR_LOG("xr: desktop mirror ON (window pinned to the LEFT eye under stereo)");
@@ -6397,10 +6735,10 @@ void handle_mirror_command(const char* args) {
         BVR_LOG("xr: desktop mirror OFF (pre-M8 behavior: the window alternates "
                 "eyes under stereo)");
     } else {
-        BVR_LOG("xr: mirror %s | holds %u blits %u (vrmirror on|off|status)",
+        BVR_LOG("xr: mirror %s | holds %u blits %u | MIRRORDLSS %s kept %u shown %u fails %u (vrmirror on|off|status|eye on|off)",
                 g_mirror.load(std::memory_order_relaxed) ? "ON" : "off",
                 g_mirrorHolds.load(std::memory_order_relaxed),
-                g_mirrorBlits.load(std::memory_order_relaxed));
+                g_mirrorBlits.load(std::memory_order_relaxed), g_mirrorEye.load() ? "on" : "off", g_mirrorEyeKeeps.load(), g_mirrorEyeBlits.load(), g_mirrorEyeFails.load());
     }
 }
 
@@ -6428,8 +6766,23 @@ void set_rendered_hfov(float hfovDeg) {
     g_renderedHfov.store(hfovDeg, std::memory_order_relaxed);
 }
 
+// PANELKEEP2 (AC4VR 2026-12-01): a null texture used to un-place the panel at once - but the overlay also hands over null on any frame
+// its panel texture is not ready (a live DLSS resize), which put the panel back in front of the head mid-use. Re-place only when the
+// panel was really closed for g_panelReplaceMs (0 = the old behaviour, `vr panelkeep <ms>`). Every re-placement is logged with its cause.
 void set_panel_texture(ID3D11Texture2D* tex) {
-    if (!tex) g_panelPlaced = false; // re-place in front of the head on the next open
+    const ULONGLONG now = GetTickCount64();
+    const uint32_t keepMs = g_panelReplaceMs.load(std::memory_order_relaxed);
+    if (!tex) {
+        if (g_panelTex && !s_panelNullSince) s_panelNullSince = now;
+        if (!keepMs && g_panelPlaced) { g_panelPlaced = false; s_panelUnplaceWhy = "panel texture gone (keep 0)"; }
+    } else {
+        if (s_panelNullSince && keepMs && now - s_panelNullSince >= keepMs && g_panelPlaced) {
+            g_panelPlaced = false; s_panelUnplaceWhy = "reopened after a close";
+        } else if (s_panelNullSince && now - s_panelNullSince < keepMs) {
+            BVR_LOG("vr: PANELKEEP2 - panel texture missing %llu ms (not a close), placement kept", now - s_panelNullSince);
+        }
+        s_panelNullSince = 0;
+    }
     g_panelTex = tex;
 }
 void recenter_panel() { g_panelPlaced = false; g_hudPlaced = false; g_screenPlaced = false; g_previewPlane.reset(); }
@@ -6509,6 +6862,10 @@ void set_screen_quad(float distM, float widthM) {
     g_screenWidthM.store(widthM, std::memory_order_relaxed);
     g_screenPlaced = false;
 }
+void set_panel_keep_ms(uint32_t ms) {
+    g_panelReplaceMs.store(ms, std::memory_order_relaxed);
+    BVR_LOG("vr: PANELKEEP2 - panel re-placed only after a close of %u ms (0 = old: any missing frame)", ms);
+}
 void set_panel_size(float widthM, float distM) {
     g_panelWidthM.store(widthM, std::memory_order_relaxed);
     g_panelDistM.store(distM, std::memory_order_relaxed);
@@ -6519,9 +6876,26 @@ void get_panel_size(float* widthM, float* distM) {
     if (distM) *distM = g_panelDistM.load(std::memory_order_relaxed);
 }
 
+// WINLIVE (2026-11-28): set_window_fast may be called again at any time (0, 0 = off); the screen textures follow at the next capture.
+std::atomic<bool> g_winFastLive{false};
+void set_window_fast(unsigned w, unsigned h) { g_winFastH = h & ~1u; g_winFastW = w & ~1u; BVR_LOG("xr: WINDOWFAST %s: screen pictures %ux%u", g_winFastW ? "armed" : "off", g_winFastW, g_winFastH); }
+bool window_fast() { return g_winFastW != 0; }
+void set_window_fast_live(bool on) { g_winFastLive.store(on); }
+void set_window_hud_on_screen(bool on) { g_windowHudEye.store(on); BVR_LOG("xr: WINDOWHUDEYE %s", on ? "on: the HUD is painted onto the 3D screen" : "off: the HUD floats as its own layer in front of the screen"); }
+bool window_hud_on_screen() { return g_windowHudEye.load(); }
+void set_window_head_move(bool on) { g_windowHeadMove.store(on); BVR_LOG("xr: WINDOWLEAN %s", on ? "on: the 3D screen's view follows head movement (not head turns)" : "off: fixed seat"); }
+bool window_head_move() { return g_windowHeadMove.load(); }
+void set_window_view(float fovDeg, float convM) {
+    g_windowFovDeg.store(fovDeg); g_windowConvM.store(convM);
+    BVR_LOG("xr: WINDOWVIEW: view %s, on the screen surface: %s", fovDeg > 10.0f ? "fixed angle" : "the screen's own angle (true window)", convM > 0.3f ? "a set distance" : "the screen distance");
+    BVR_LOG("xr: WINDOWVIEW values: %.1f deg, %.2f m", fovDeg, convM);
+}
+void set_window_hud_single(bool on) { g_windowHudSingle.store(on); BVR_LOG("xr: WINDOWHUDSINGLE %s", on ? "on: the HUD (when not on the screen) is one layer for both eyes" : "off: per-eye pair"); }
+void set_window_hud_gamma(bool on) { g_windowHudGamma.store(on); BVR_LOG("xr: WINDOWHUDGAMMA %s", on ? "on: HUD blended in the game's gamma (plain view)" : "off: HUD through the sRGB view (old, washed out)"); }
 void set_window_mode(bool on, float distM, float widthM) {
     if (distM > 0.5f && distM < 50.0f) g_windowDistM.store(distM);
     if (widthM > 0.3f && widthM < 60.0f) g_windowWidthM.store(widthM);
+    if (!on && g_winFastW && g_window.load() && !g_winFastLive.load()) { BVR_LOG("xr: WINDOWFAST: this session renders 16:9 for the screen - the full view comes back at the next start"); return; }
     const bool was = g_window.exchange(on);
     if (on && !was) g_windowPlaced = false;   // WINDOWKEEP: a new anchor only when switched on
     if (was != on) g_runtimeRecenters.fetch_add(1, std::memory_order_relaxed);   // the adapter takes a fresh straight-ahead (METARECENTRE)
@@ -7025,6 +7399,14 @@ uint32_t runtime_recenter_count() { return 0; }
 bool runtime_is_steamvr() { return false; }
 void set_screen_room(bool) {}
 void set_window_mode(bool, float, float) {}
+void set_window_fast(unsigned, unsigned) {}
+bool window_fast() { return false; }
+void set_window_fast_live(bool) {}
+void set_window_hud_on_screen(bool) {}
+bool window_hud_on_screen() { return false; }
+void set_window_hud_gamma(bool) {}
+void set_window_hud_single(bool) {}
+void set_window_view(float, float) {}
 bool window_mode() { return false; }
 void window_size(float* d, float* w) { if (d) *d = 3.f; if (w) *w = 4.3f; }
 bool screen_room() { return false; }
@@ -7047,6 +7429,7 @@ bool hud_eyes_active() { return false; }
 void get_screen_quad(float* d, float* w) { if (d) *d = 0; if (w) *w = 0; }
 void set_screen_quad(float, float) {}
 void set_panel_size(float, float) {}
+void set_panel_keep_ms(uint32_t) {}
 void get_panel_size(float* w, float* d) { if (w) *w = 0; if (d) *d = 0; }
 bool asym_fov() { return false; }
 bool eye_fov_angles(int, float*) { return false; }

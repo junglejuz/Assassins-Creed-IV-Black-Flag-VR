@@ -2,6 +2,7 @@
 
 #include "core/framework/command.h"
 #include "core/gfx/frame_inspector.h"
+#include "core/gfx/ctx_twin.h"
 #include "core/gfx/gfx_hud.h"
 #include "core/gfx/hud_capture.h"
 #include "core/ui/overlay.h"
@@ -30,6 +31,8 @@ ResizeBuffersFn g_origResizeBuffers = nullptr;
 std::atomic<bool> g_loggedFirstPresent{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<uint32_t> g_lastPresentTid{0};
+std::atomic<PreResizeHook> g_preResize{nullptr};    // WINLIVE
+std::atomic<PostResizeHook> g_postResize{nullptr};
 
 void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     DXGI_SWAP_CHAIN_DESC desc{};
@@ -59,6 +62,31 @@ void LogSwapchainInfo(IDXGISwapChain* swapchain) {
     }
 }
 
+// HOOKWATCH (2026-11-27, AC4VR: with OFXR Bridge loaded all 18 inspector hooks report installed but see 0 draws): every ~5 s log the
+// live immediate context's vtable, the module each draw entry points into, and the first byte there (E9 = our MinHook jmp).
+static void hook_watch(IDXGISwapChain* sc, uint64_t presents) {
+    static void** firstVt = nullptr; static void* firstFn[3]{};
+    if ((presents % 300) != 1) return;
+    ID3D11Device* dev = nullptr; if (FAILED(sc->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
+    ID3D11DeviceContext* ctx = nullptr; dev->GetImmediateContext(&ctx);
+    if (ctx) {
+        void** vt = *reinterpret_cast<void***>(ctx); const int idx[3] = {12, 13, 33};   // DrawIndexed, Draw, OMSetRenderTargets
+        char line[700]; int n = snprintf(line, sizeof line, "[gfx] HOOKWATCH dev %p ctx %p vtable %p%s |", (void*)dev, (void*)ctx, (void*)vt, firstVt && vt != firstVt ? " (CHANGED)" : "");
+        for (int k = 0; k < 3; ++k) { void* f = vt[idx[k]]; HMODULE m = nullptr; char name[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)f, &m)) { GetModuleFileNameA(m, name, MAX_PATH); }
+            const char* base = strrchr(name, 0x5C); base = base ? base + 1 : name;
+            unsigned char b0 = 0; __try { b0 = *(unsigned char*)f; } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            if (!firstVt) firstFn[k] = f;
+            n += snprintf(line + n, sizeof line - n, " [%d] %p %s byte %02X%s", idx[k], f, base, b0, f != firstFn[k] ? " (CHANGED)" : "");
+            if (n >= (int)sizeof line) break; }
+        static char lastLine[700] = "";
+        const char* body = strchr(line, '|');   // log only the first line and changes (the device / context part never changes)
+        if (!firstVt || (body && strcmp(body, lastLine))) { BVR_LOG("%s", line); if (body) strncpy_s(lastLine, body, _TRUNCATE); }
+        if (!firstVt) firstVt = vt;
+        ctx->Release();
+    }
+    dev->Release();
+}
 thread_local void (*t_midStep)() = nullptr;
 HRESULT process_frame(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags, bool desktopPresent) {
     const auto forward=[&] {return desktopPresent && g_origPresent ? g_origPresent(swapchain,syncInterval,flags):S_FALSE;};
@@ -75,6 +103,10 @@ HRESULT process_frame(IDXGISwapChain* swapchain, UINT syncInterval, UINT flags, 
     if(owner.OutputWindow!=gameWindow) return forward();
     bvr::aa::scene::on_present(swapchain);
     const uint64_t presents = g_presentCount.fetch_add(1, std::memory_order_relaxed);
+    hook_watch(swapchain, presents);
+    {   // CTXTWIN: hook any function d3d11 switched a hooked context slot to (cheap compare per slot)
+        ID3D11Device* d = nullptr; if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&d))) && d) { ID3D11DeviceContext* c = nullptr; d->GetImmediateContext(&c); if (c) { bvr::gfx::ctxtwin::poll(c); c->Release(); } d->Release(); }
+    }
     g_lastPresentTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
     // Cheap re-arm of our unhandled-exception filter (~every 10 s at 60 fps).
     // The game, the Steam overlay and the 2K SDK all install theirs after our
@@ -176,10 +208,24 @@ HRESULT WINAPI PresentDetour(IDXGISwapChain* swapchain, UINT syncInterval, UINT 
 HRESULT WINAPI ResizeBuffersDetour(IDXGISwapChain* swapchain, UINT bufferCount,
                                    UINT width, UINT height, DXGI_FORMAT format,
                                    UINT swapchainFlags) {
+    {   // WINLIVE: the game side drops its back-buffer references first and may set the size
+        unsigned w = width, h = height;
+        if (PreResizeHook f = g_preResize.load(std::memory_order_relaxed)) f(swapchain, w, h);
+        if (w != width || h != height) BVR_LOG("ResizeBuffers: size %ux%u -> %ux%u (game hook)", width, height, w, h);
+        width = w; height = h;
+    }
     vr::on_resize(width, height, static_cast<unsigned>(format));
     overlay::on_resize();
     hud::release_resources(); // recreated lazily at the new size
+    {   // WINLIVE diagnostic: references still held on buffer 0 right before the call (DXGI refuses a resize while any exist)
+        ID3D11Texture2D* bb = nullptr;
+        if (SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(&bb))) && bb) {
+            bb->AddRef(); const ULONG refs = bb->Release(); bb->Release();
+            BVR_LOG("ResizeBuffers: buffer 0 holds %lu reference(s) besides ours (0 = free to resize)", refs > 0 ? refs - 1 : 0);
+        }
+    }
     HRESULT hr = g_origResizeBuffers(swapchain, bufferCount, width, height, format, swapchainFlags);
+    if (PostResizeHook f = g_postResize.load(std::memory_order_relaxed)) f(swapchain, width, height, long(hr));
     BVR_LOG("ResizeBuffers: %ux%u format %u -> hr=0x%08X", width, height, format, hr);
     {
         // Batman City: who resized? (exe-relative return addresses; the game clamps its
@@ -291,6 +337,8 @@ uint32_t last_present_tid() {
 uint64_t present_count() {
     return g_presentCount.load(std::memory_order_relaxed);
 }
+void set_pre_resize_hook(PreResizeHook fn) { g_preResize.store(fn); }
+void set_post_resize_hook(PostResizeHook fn) { g_postResize.store(fn); }
 
 void process_bridge_frame(IDXGISwapChain* frame) {process_frame(frame,0,0,false);}
 void process_bridge_frame_mid(IDXGISwapChain* frame, void (*mid)()) {t_midStep=mid;process_frame(frame,0,0,false);t_midStep=nullptr;}

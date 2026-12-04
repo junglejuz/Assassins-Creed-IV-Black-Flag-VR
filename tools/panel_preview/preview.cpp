@@ -19,7 +19,7 @@ struct Fake : ac4::panel::PanelApi {
     int next = 3, last = 3, pct = 100, preset = 0, afwM = 2, lens = 1, ms = 1;
     char nt[160] = "PICTURES SAVED";
     bool on3d() override { return b3d; } void set_on3d(bool v) override { b3d = v; } unsigned pairs_per_second() override { return 61; }
-    void recentre() override {} bool level_horizon() override { return lvl; } void set_level_horizon(bool v) override { lvl = v; }
+    void recentre() override {} bool head_aim() override { return ha; } void set_head_aim(bool v) override { ha = v; } bool ha = true; bool level_horizon() override { return lvl; } void set_level_horizon(bool v) override { lvl = v; }
     bool load_3d() override { return l3; } void set_load_3d(bool v) override { l3 = v; }
     float world_scale() override { return ws; } void set_world_scale(float v) override { ws = v; }
     float cam_offset(int a) override { return co[a]; } void set_cam_offset(int a, float v) override { co[a] = v; }
@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
     ImGui_ImplDX11_Init(dev, ctx);
     io.DisplaySize = ImVec2(float(S), float(S)); io.DeltaTime = 1.f / 60;
     Fake api;
+    if (std::getenv("PV_AFW")) api.afwOn = true;   // PANELFIT: worst case of PICTURE (AFW's extra row)
     if (argc > 2 && !std::strcmp(argv[2], "nav")) {   // NAVTEST: D-pad down step by step through every section, log where the cursor lands
         io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
         auto frame = [&](int req) { ImGui_ImplDX11_NewFrame(); ImGui::NewFrame(); ac4::panel::draw(api, 0, req); ImGui::Render(); ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData()); };
@@ -92,6 +93,7 @@ int main(int argc, char** argv) {
     for (int tab = 0; tab < ac4::panel::section_count(); ++tab) {
         for (int frame = 0; frame < 4; ++frame) {   // a few frames: layout, focus and fonts settle
             io.AddMousePosEvent(hx, hy);
+            if (argc > 4 && frame >= 1) io.AddMouseWheelEvent(0.f, float(atof(argv[4])));   // [wheel]: scroll the card under the hover point
             ImGui_ImplDX11_NewFrame(); ImGui::NewFrame();
             ac4::panel::draw(api, 0, frame == 0 ? tab : -1);
             ImGui::Render();
